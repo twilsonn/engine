@@ -3,12 +3,19 @@
 //! The scene + immediate-mode 3D pipelines share one bind-group layout
 //! for lighting data: the Lighting UBO, env/IBL textures, the shadow
 //! cascade, (on clustered devices) the froxel buffers at bindings
-//! 10-12, and (on desktop) the local-light shadow maps at 16-17. The bind group is rebuilt whenever the env source changes
+//! 10-12, (on desktop) the local-light shadow maps at 16-17 and the clouds'
+//! shadow map at 18-19. The bind group is rebuilt whenever the env source changes
 //! (HDR load, panorama, procedural sky); every rebuild goes through
 //! [`Renderer::make_lighting_bind_group`] so the entry list exists in
 //! exactly one place and cannot drift between call sites.
 
 use super::{froxel, Renderer};
+
+/// Group-1 bindings of the volumetric clouds' shadow map, which the ground's
+/// cloud shadow reads (`cloud_shadow_from_map`, common/clouds.wgsl). Past the
+/// local-light shadows' 16/17.
+pub(super) const CLOUD_SHADOW_BINDING: u32 = 18;
+pub(super) const CLOUD_SHADOW_SAMPLER_BINDING: u32 = 19;
 
 /// Create the group-1 layout. `clustered` appends the froxel bindings —
 /// set when [`froxel::FroxelPass::supported`] holds for the device.
@@ -89,6 +96,19 @@ pub(super) fn create_lighting_layout(
             ty: tex_float,
             count: None,
         },
+        // 18/19: the volumetric clouds' shadow map and its sampler.
+        wgpu::BindGroupLayoutEntry {
+            binding: CLOUD_SHADOW_BINDING,
+            visibility: frag,
+            ty: tex_float,
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: CLOUD_SHADOW_SAMPLER_BINDING,
+            visibility: frag,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ];
     if clustered {
         entries.extend(froxel::extra_lighting_layout_entries());
@@ -150,6 +170,7 @@ pub(super) struct LightingBindSources<'a> {
     pub brdf_lut_sampler: &'a wgpu::Sampler,
     pub shadow_map: &'a crate::shadows::ShadowMap,
     pub froxel: Option<&'a froxel::FroxelPass>,
+    pub cloud_shadow_map: &'a super::volumetric_clouds::CloudShadowMap,
 }
 
 /// The single source of truth for the group-1 entry list — every
@@ -194,6 +215,14 @@ pub(super) fn create_lighting_bind_group(
         wgpu::BindGroupEntry {
             binding: 9,
             resource: wgpu::BindingResource::TextureView(diffuse_view),
+        },
+        wgpu::BindGroupEntry {
+            binding: CLOUD_SHADOW_BINDING,
+            resource: wgpu::BindingResource::TextureView(&src.cloud_shadow_map.view),
+        },
+        wgpu::BindGroupEntry {
+            binding: CLOUD_SHADOW_SAMPLER_BINDING,
+            resource: wgpu::BindingResource::Sampler(&src.cloud_shadow_map.sampler),
         },
     ];
     if let Some(f) = src.froxel {
@@ -261,6 +290,7 @@ impl Renderer {
                 brdf_lut_sampler: &self.brdf_lut_sampler,
                 shadow_map: &self.shadow_map,
                 froxel: self.froxel.as_ref(),
+                cloud_shadow_map: &self.cloud_shadow_map,
             },
             env_view,
             diffuse_view,

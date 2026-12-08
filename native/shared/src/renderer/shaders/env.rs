@@ -780,7 +780,8 @@ struct SkyUniforms {
     shape:    vec4<f32>,  // RDR2's g_CloudShape: the coverage thresholds where layer 1
                           // starts (x) and is full (y), and layer 2's (z, w)
     displace: vec4<f32>,  // x = displacement reach (m), y = displacement-map tiles per
-                          // metre; zw unused
+                          // metre; zw = world xz of the cloud shadow map's centre,
+                          // on the band base (cloud_shadow_fs)
 };
 
 struct SunUniforms {
@@ -907,8 +908,8 @@ fn cloud_sky_ambient(sun_dir: vec3<f32>) -> vec3<f32> {
 // a coverage map says where each of two layers has cloud, a height LUT how
 // tall it stands, a displacement map moves the 3D noise that erodes it into
 // separate clouds. The slab spans 40% of its thickness below the deck height
-// and 60% above. The ground's shadows still read the procedural field
-// (`cloud_shadow_at_weather`), so they no longer match these clouds.
+// and 60% above. The ground's shadows read the same maps
+// (`cloud_shadow_maps`), so they lie under these clouds.
 
 const VC_SIGMA: f32 = 0.07;        // extinction per metre at density 1 (cumulus)
 // The march probes empty sky in coarse steps without the detail noise, and
@@ -976,10 +977,7 @@ fn vc_map_uv(xz: vec2<f32>) -> vec2<f32> {
 // next and the top and bottom rows are reached exactly.
 fn vc_height_lut(h: f32, column: f32) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(cloud_height_lut_tex));
-    let uv = vec2<f32>(
-        (clamp(column, 0.0, size.x - 1.0) + 0.5) / size.x,
-        (clamp(h, 0.0, 1.0) * (size.y - 1.0) + 0.5) / size.y);
-    return textureSampleLevel(cloud_height_lut_tex, lut_samp, uv, 0.0);
+    return textureSampleLevel(cloud_height_lut_tex, lut_samp, cloud_lut_uv(h, column, size), 0.0);
 }
 
 // A cloud map drawn over the sky, to check what the game bound. Coverage and
@@ -1021,20 +1019,9 @@ fn vc_base() -> f32 {
     return u.cloud.y - 0.4 * u.volume.y;
 }
 
-// The height LUT column the clouds read: cumulus, until the game picks the
-// weather (stage 4 of the RDR2 plan).
-const VC_WEATHER_COLUMN: f32 = 0.0;
-// The weather's cloud cover at which the coverage map is used as it is:
-// fair-weather cumulus. More cover adds to the coverage, less takes from it;
-// an unset cover (< 0) leaves it alone.
-const VC_FAIR_COVER: f32 = 0.3;
-
-// smoothstep, but a layer whose edges meet (turned off: both at 1 or more)
-// is empty rather than undefined.
-fn vc_smoothstep2(lo: vec2<f32>, hi: vec2<f32>, x: vec2<f32>) -> vec2<f32> {
-    let t = clamp((x - lo) / max(hi - lo, vec2<f32>(1e-4)), vec2<f32>(0.0), vec2<f32>(1.0));
-    return t * t * (3.0 - 2.0 * t);
-}
+// The LUT column, fair cover and layer smoothstep are common/clouds.wgsl's
+// (CLOUD_WEATHER_COLUMN, CLOUD_FAIR_COVER, cloud_map_density), which the
+// ground's shadow reads too.
 
 // Density (0..1 x the density setting) at world point `p`. `detail` adds the
 // edge erosion; the light march leaves it out. `margin` dilates the shape:
@@ -1057,11 +1044,9 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
     // smoothstep(start + offset, full + offset, coverage), with the LUT's
     // offset at this altitude; 1 removes the layer there.
     let cov_lod = max(footprint + log2(u.quality.z * f32(textureDimensions(cloud_coverage_tex).x)), 0.0);
-    var c = textureSampleLevel(cloud_coverage_tex, cloud_noise_samp, vc_map_uv(q.xz), cov_lod).rg;
-    if (cover >= 0.0) { c = c + (cover - VC_FAIR_COVER); }
-    let lut = vc_height_lut(h, VC_WEATHER_COLUMN);
-    let layers = vc_smoothstep2(u.shape.xz + lut.rg, u.shape.yw + lut.rg, c);
-    let d = max(layers.x, layers.y);
+    let c = cloud_map_coverage(cloud_coverage_tex, cloud_noise_samp, q.xz, u.quality.z, cov_lod, cover);
+    let lut = vc_height_lut(h, CLOUD_WEATHER_COLUMN);
+    let d = cloud_map_density(u.shape, lut.rg, c);
     // No coverage, no cloud: the erosion below only takes away, and the
     // probe's margin must not grow cloud out of clear sky.
     if (d <= 0.0) { return 0.0; }
@@ -1334,6 +1319,44 @@ fn vc_subpixel_jitter(frame: f32, start: u32) -> vec2<f32> {
         f = f / vec2<f32>(2.0, 3.0);
     }
     return h - 0.5;
+}
+
+// --- Cloud shadow map ----------------------------------------------------------
+//
+// The ground's cloud shadow (`cloud_shadow_from_map`, common/clouds.wgsl). Each
+// texel is a point on the base of the cloud band, CLOUD_SHADOW_EXTENT metres
+// across the map round `u.displace.zw`; it marches up the sun ray through the
+// band and keeps the transmittance. The same density as the clouds on screen,
+// noise and displacement included, so each shadow has its cloud overhead; the
+// fine detail is left out, as in the clouds' own light march. The coverage map
+// alone is kilometres across and smooth: its shadow was an even dimming, the
+// separate puffs being the noise's.
+const CLOUD_SHADOW_EXTENT: f32 = 8000.0;
+// Texels a side (volumetric_clouds::SHADOW_MAP_SIZE): 31 m each.
+const CLOUD_SHADOW_SIZE: f32 = 256.0;
+const CLOUD_SHADOW_STEPS: i32 = 16;
+
+@fragment
+fn cloud_shadow_fs(in: VsOut) -> @location(0) vec4<f32> {
+    let sun_dir = normalize(sun_u.sun.xyz);
+    if (sun_dir.y <= 0.02) { return vec4<f32>(1.0); }
+    // The ground reads uv = 0.5 + (xz - centre) / extent: v grows with z,
+    // down the rows, while ndc y grows up them.
+    let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
+    let base_xz = u.displace.zw + (uv - 0.5) * CLOUD_SHADOW_EXTENT;
+    let start = vec3<f32>(base_xz.x, vc_base(), base_xz.y);
+    // Through the whole band along the sun.
+    let step = u.volume.y / sun_dir.y / f32(CLOUD_SHADOW_STEPS);
+    // The noise read at the texel's footprint or the step, whichever is wider.
+    let texel = CLOUD_SHADOW_EXTENT / CLOUD_SHADOW_SIZE;
+    let footprint = log2(max(texel, step));
+    let cover = u.intensity.z;
+    var od = 0.0;
+    for (var i = 0; i < CLOUD_SHADOW_STEPS; i = i + 1) {
+        let p = start + sun_dir * ((f32(i) + 0.5) * step);
+        od = od + vc_density(p, cover, false, 0.0, footprint) * VC_SIGMA * step;
+    }
+    return vec4<f32>(exp(-od), 0.0, 0.0, 1.0);
 }
 
 struct CloudMarchOut {

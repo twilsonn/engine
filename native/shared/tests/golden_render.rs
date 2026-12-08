@@ -1154,6 +1154,152 @@ fn physical_texcoord_1_matches_between_retained_cached_shadow_and_reactive_paths
     );
 }
 
+/// Mean of the red, green and blue bytes in the middle quarter (half the
+/// width by half the height) of a `w`-wide RGBA capture.
+fn centre_mean_rgb(w: u32, h: u32, rgba: &[u8]) -> f64 {
+    let (w, h) = (w as usize, h as usize);
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for y in h / 4..h * 3 / 4 {
+        for x in w / 4..w * 3 / 4 {
+            let p = &rgba[(y * w + x) * 4..][..3];
+            sum += u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]);
+            n += 3;
+        }
+    }
+    sum as f64 / n as f64
+}
+
+#[test]
+fn ground_cloud_shadow_follows_the_cloud_maps_under_volumetric_clouds() {
+    let Some(mut eng) = try_engine() else {
+        eprintln!("skip: no GPU adapter");
+        return;
+    };
+    // A 4 x 4 coverage map, both layers solid or clear, and a one-column LUT
+    // that lets layer 1 through at every height and removes layer 2.
+    let coverage = |value: u8| vec![value; 4 * 4 * 4];
+    let solid = eng.renderer.load_cloud_map("test_solid", &coverage(0xff), 1, 4, 4).unwrap();
+    let clear = eng.renderer.load_cloud_map("test_clear", &coverage(0), 1, 4, 4).unwrap();
+    let lut = eng.renderer.load_cloud_map("test_lut", &[0, 255, 0, 255].repeat(4), 2, 1, 4).unwrap();
+    // Full-strength shadows from a deck at 1400 m, not drifting. The
+    // procedural sky draws the volumetric clouds, and their shadow map.
+    eng.renderer.set_cloud_shadows(1.0, 1400.0, 0.0004, 0.0);
+    eng.renderer.set_procedural_sky(true, 1.0, 1.0, 0.3);
+    // A scene node: the scene shader is what takes the clouds' shadow.
+    let (floor_vertices, floor_indices) = cube_verts(0.5, [0.72, 0.72, 0.72, 1.0]);
+    let floor = eng.scene.create_node();
+    eng.scene.update_geometry(floor, floor_vertices, floor_indices);
+    eng.scene.set_transform(
+        floor,
+        [[30.0, 0.0, 0.0, 0.0], [0.0, 0.2, 0.0, 0.0], [0.0, 0.0, 30.0, 0.0], [0.0, -0.1, 0.0, 1.0]],
+    );
+
+    // `sun` is the directional light's intensity.
+    let under = |eng: &mut EngineState, map: u32, sun: f64| {
+        eng.renderer.set_cloud_maps(map, lut, 0).unwrap();
+        let (w, h, rgba) = render(eng, 3, |eng: &mut EngineState| {
+            let r = &mut eng.renderer;
+            r.set_clear_color(10.0, 14.0, 20.0, 255.0);
+            r.begin_mode_3d(0.0, 6.0, 8.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 50.0, 0.0);
+            r.set_ambient_light(205.0, 215.0, 230.0, 0.1);
+            r.set_directional_light(0.2, 1.0, 0.1, 255.0, 248.0, 235.0, sun);
+            r.set_sun_direction(0.2, 1.0, 0.1, 1.0);
+        });
+        centre_mean_rgb(w, h, &rgba)
+    };
+
+    eng.renderer.set_volumetric_clouds(true, 700.0, 1.0, 1.0);
+    let sunny = under(&mut eng, clear, 2.0);
+    let shaded = under(&mut eng, solid, 2.0);
+    let no_sun = under(&mut eng, clear, 0.0);
+    eprintln!("cloud shadow: clear {sunny:.1}, solid {shaded:.1}, no sun {no_sun:.1}");
+    // Solid cloud overhead takes all the direct sun, and nothing else.
+    assert!(
+        sunny - no_sun > 10.0 && (shaded - no_sun).abs() < 0.1 * (sunny - no_sun),
+        "a solid coverage map did not take the sun off the ground: \
+         clear {sunny:.1}, solid {shaded:.1}, no sun {no_sun:.1}"
+    );
+
+    // The flat deck draws the procedural field, and so does its shadow.
+    eng.renderer.set_volumetric_clouds(false, 700.0, 1.0, 1.0);
+    let flat_clear = under(&mut eng, clear, 2.0);
+    let flat_solid = under(&mut eng, solid, 2.0);
+    assert!(
+        (flat_clear - flat_solid).abs() < 0.5,
+        "the flat deck's shadow read the cloud maps: clear {flat_clear:.1}, solid {flat_solid:.1}"
+    );
+}
+
+#[test]
+fn ground_cloud_shadow_breaks_into_the_clouds_own_puffs() {
+    // The coverage map is kilometres across and smooth; the separate clouds
+    // are carved out of it by the 3D noise. A shadow read from coverage alone
+    // was an even dimming with no cloud in it.
+    let Some(mut eng) = try_engine() else {
+        eprintln!("skip: no GPU adapter");
+        return;
+    };
+    // Even coverage 0.65 everywhere: layer 1 half full (it runs 0.5 to 0.8).
+    let half_full = (0.65f32 * 65535.0) as u16;
+    let coverage: Vec<u8> = (0..4 * 4).flat_map(|_| [half_full.to_le_bytes(), half_full.to_le_bytes()].concat()).collect();
+    let map = eng.renderer.load_cloud_map("test_even", &coverage, 1, 4, 4).unwrap();
+    // Layer 1 at every height; B = how hard the noise erodes it.
+    let lut = |softness: u8| [0, 255, softness, 255].repeat(4);
+    let eroding = eng.renderer.load_cloud_map("test_eroding", &lut(204), 2, 1, 4).unwrap();
+    let solid = eng.renderer.load_cloud_map("test_uneroded", &lut(0), 2, 1, 4).unwrap();
+    eng.renderer.set_cloud_shadows(1.0, 1400.0, 0.0004, 0.0);
+    eng.renderer.set_procedural_sky(true, 1.0, 1.0, 0.3);
+    eng.renderer.set_volumetric_clouds(true, 700.0, 1.0, 1.0);
+    eng.renderer.set_camera_clip_planes(1.0, 5000.0);
+    // A floor 4 km across, seen from 800 m straight up: some 750 m of it.
+    let (floor_vertices, floor_indices) = cube_verts(0.5, [0.72, 0.72, 0.72, 1.0]);
+    let floor = eng.scene.create_node();
+    eng.scene.update_geometry(floor, floor_vertices, floor_indices);
+    eng.scene.set_transform(
+        floor,
+        [[4000.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 4000.0, 0.0], [0.0, -0.5, 0.0, 1.0]],
+    );
+    // The spread (max - min) of the floor's brightness, in 8 x 8 blocks so
+    // single pixels' noise doesn't count.
+    let spread = |eng: &mut EngineState, lut: u32| {
+        eng.renderer.set_cloud_maps(map, lut, 0).unwrap();
+        let (w, h, rgba) = render(eng, 3, |eng: &mut EngineState| {
+            let r = &mut eng.renderer;
+            r.set_clear_color(10.0, 14.0, 20.0, 255.0);
+            r.begin_mode_3d(0.0, 800.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 50.0, 0.0);
+            r.set_ambient_light(205.0, 215.0, 230.0, 0.1);
+            r.set_directional_light(0.0, 1.0, 0.0, 255.0, 248.0, 235.0, 2.0);
+            r.set_sun_direction(0.0, 1.0, 0.0, 1.0);
+        });
+        let (w, h) = (w as usize, h as usize);
+        let mut blocks = Vec::new();
+        for by in (h / 8..h * 7 / 8).step_by(8) {
+            for bx in (w / 8..w * 7 / 8).step_by(8) {
+                let mut sum = 0u64;
+                for y in by..by + 8 {
+                    for x in bx..bx + 8 {
+                        let p = &rgba[(y * w + x) * 4..][..3];
+                        sum += u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]);
+                    }
+                }
+                blocks.push(sum as f64 / (8.0 * 8.0 * 3.0));
+            }
+        }
+        let max = blocks.iter().cloned().fold(f64::MIN, f64::max);
+        let min = blocks.iter().cloned().fold(f64::MAX, f64::min);
+        max - min
+    };
+    let carved = spread(&mut eng, eroding);
+    let even = spread(&mut eng, solid);
+    eprintln!("cloud shadow spread: eroded {carved:.1}, uneroded {even:.1}");
+    assert!(
+        carved > 20.0 && even < 5.0,
+        "the ground's cloud shadow does not follow the clouds' noise: \
+         spread {carved:.1} with erosion, {even:.1} without"
+    );
+}
+
 #[test]
 fn physical_transmission_casts_a_bounded_colored_directional_shadow() {
     let Some(mut eng) = try_engine() else {

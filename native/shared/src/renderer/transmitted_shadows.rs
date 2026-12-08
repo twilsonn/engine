@@ -55,6 +55,12 @@ struct TransmittedShadowResolveUniforms {
     cloud: [f32; 4],
     /// xy = render extent, zw reserved.
     target_size: [f32; 4],
+    /// The scene's `Lighting::weather`, `cloud_shadow` and
+    /// `cloud_shadow_origin`: the direct light this pass corrects was
+    /// shadowed by the clouds with them.
+    weather: [f32; 4],
+    cloud_shadow: [f32; 4],
+    cloud_shadow_origin: [f32; 4],
 }
 
 const TRANSMITTED_SHADOW_CASTER_WGSL: &str = r#"
@@ -340,6 +346,9 @@ struct ResolveUniforms {
     wind: vec4<f32>,
     cloud: vec4<f32>,
     target_size: vec4<f32>,
+    weather: vec4<f32>,
+    cloud_shadow: vec4<f32>,
+    cloud_shadow_origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ResolveUniforms;
@@ -352,6 +361,8 @@ struct ResolveUniforms {
 @group(0) @binding(7) var trans_depth_0: texture_depth_2d;
 @group(0) @binding(8) var trans_depth_1: texture_depth_2d;
 @group(0) @binding(9) var trans_depth_2: texture_depth_2d;
+@group(0) @binding(10) var cloud_shadow_tex: texture_2d<f32>;
+@group(0) @binding(11) var cloud_shadow_samp: sampler;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -556,13 +567,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // indirect term and must not be recolored by glass.
     let opaque_visibility = clamp(1.0 - albedo_sample.a, 0.0, 1.0);
     let light_dir = normalize(u.sun_dir.xyz);
-    let cloud_visibility = cloud_shadow_at(
-        world_pos,
-        light_dir,
-        u.wind.xy,
-        u.wind.w,
-        u.cloud,
-    );
+    // The same cloud shadow the scene shader gave this pixel's sun.
+    var cloud_visibility = 1.0;
+    if (u.cloud_shadow.x > 0.5) {
+        cloud_visibility = cloud_shadow_from_map(
+            world_pos, light_dir, u.cloud, u.weather.x,
+            u.cloud_shadow, u.cloud_shadow_origin, cloud_shadow_tex, cloud_shadow_samp);
+    } else {
+        cloud_visibility = cloud_shadow_at_weather(
+            world_pos, light_dir, u.wind.xy, u.wind.w, u.cloud, u.weather.x);
+    }
     let direct = primary_direct(
         n,
         v,
@@ -812,6 +826,13 @@ impl TransmittedShadowResources {
                 depth_texture_layout_entry(7),
                 depth_texture_layout_entry(8),
                 depth_texture_layout_entry(9),
+                float_texture_layout_entry(10),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -870,6 +891,9 @@ impl TransmittedShadowResources {
                 wind: [0.0; 4],
                 cloud: [0.0; 4],
                 target_size: [1.0, 1.0, 0.0, 0.0],
+                weather: [-1.0, 0.0, 0.0, 0.0],
+                cloud_shadow: [0.0; 4],
+                cloud_shadow_origin: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1403,6 +1427,9 @@ impl Renderer {
             wind: self.lighting_uniforms.wind,
             cloud: self.lighting_uniforms.cloud,
             target_size: [width as f32, height as f32, 0.0, 0.0],
+            weather: self.lighting_uniforms.weather,
+            cloud_shadow: self.lighting_uniforms.cloud_shadow,
+            cloud_shadow_origin: self.lighting_uniforms.cloud_shadow_origin,
         };
         self.queue.write_buffer(
             &resources.resolve_uniform_buffer,
@@ -1454,6 +1481,14 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 9,
                             resource: wgpu::BindingResource::TextureView(&resources.depth_views[2]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(&self.cloud_shadow_map.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::Sampler(&self.cloud_shadow_map.sampler),
                         },
                     ],
                 }));

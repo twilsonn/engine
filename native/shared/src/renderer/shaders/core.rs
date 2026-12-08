@@ -53,6 +53,8 @@ struct Lighting {
     cloud: vec4<f32>,  // x=shadow strength, y=deck height, z=scale, w=drift m/s
     frame_misc: vec4<f32>, // x=delta_time (prev-frame wind, for motion vectors); y,z=cut-out edge fade; w=cut-out env specular removed
     weather: vec4<f32>, // x=cloud cover (<0 = unset), y=surface wetness
+    cloud_shadow: vec4<f32>, // x=1 when the cloud shadow map is current, y=band base (m), z=1/map extent (m)
+    cloud_shadow_origin: vec4<f32>, // xy=world xz of the cloud shadow map's centre
 };
 
 struct MaterialFactors {
@@ -116,6 +118,9 @@ struct VertexOutputScene {
 @group(1) @binding(5) var shadow_tex: texture_depth_2d_array;
 @group(1) @binding(8) var shadow_samp: sampler_comparison;
 @group(1) @binding(9) var env_diffuse_tex: texture_2d<f32>;
+// The volumetric clouds' shadow map (renderer/volumetric_clouds.rs).
+@group(1) @binding(18) var cloud_shadow_tex: texture_2d<f32>;
+@group(1) @binding(19) var cloud_shadow_samp: sampler;
 @group(2) @binding(0) var base_color_tex: texture_2d<f32>;
 @group(2) @binding(1) var base_color_samp: sampler;
 @group(2) @binding(2) var normal_tex: texture_2d<f32>;
@@ -1276,9 +1281,20 @@ fn shade_main_scene(in: VertexOutputScene, front_facing: bool) -> SceneOut {
     // blocks the sun, it does not stop the sky from being blue. Multiplying it
     // into ambient as well is what makes cloud shadows read as flat grey paint
     // instead of shade. Costs nothing when strength is 0 (the default).
-    let direct_shadow = direct_shadow_raw * cloud_shadow_at_weather(
-        in.world_pos, legacy_dir, lighting.wind.xy, lighting.wind.w, lighting.cloud,
-        lighting.weather.x);
+    // Under the volumetric clouds the shadow comes from their shadow map; the
+    // flat deck keeps its procedural field, so either way it is the shadow of
+    // the clouds on screen.
+    var cloud_sun = 1.0;
+    if (lighting.cloud_shadow.x > 0.5) {
+        cloud_sun = cloud_shadow_from_map(
+            in.world_pos, legacy_dir, lighting.cloud, lighting.weather.x,
+            lighting.cloud_shadow, lighting.cloud_shadow_origin, cloud_shadow_tex, cloud_shadow_samp);
+    } else {
+        cloud_sun = cloud_shadow_at_weather(
+            in.world_pos, legacy_dir, lighting.wind.xy, lighting.wind.w, lighting.cloud,
+            lighting.weather.x);
+    }
+    let direct_shadow = direct_shadow_raw * cloud_sun;
     if (alpha_cutoff > 0.0) {
         // Foliage wrap-lambert (energy-conserving wrap, w = 0.45): a leaf
         // turning from the sun rolls off softly — light transmits and

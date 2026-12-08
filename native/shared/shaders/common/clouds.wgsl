@@ -225,3 +225,78 @@ fn cloud_shadow_at_weather(world_pos: vec3<f32>, sun_dir: vec3<f32>,
         cloud_deck_hit(world_pos, sun_dir, cp.y), wind_xy, t, cp, cover);
     return 1.0 - cov * strength * smoothstep(0.02, 0.20, up);
 }
+
+// --- RDR2 cloud maps -----------------------------------------------------------
+//
+// The volumetric clouds take their shape from the cloud maps
+// (renderer/cloud_maps.rs, `vc_density` in renderer/shaders/env.rs). Textures
+// are passed in, so the shaders that bind them in other groups can share these.
+
+// The height LUT column the clouds read: cumulus, until the game picks the
+// weather (stage 4 of the RDR2 plan).
+const CLOUD_WEATHER_COLUMN: f32 = 0.0;
+// The weather's cloud cover at which the coverage map is used as it is:
+// fair-weather cumulus. More cover adds to the coverage, less takes from it;
+// an unset cover (< 0) leaves it alone.
+const CLOUD_FAIR_COVER: f32 = 0.3;
+
+// smoothstep, but a layer whose edges meet (turned off: both at 1 or more)
+// is empty rather than undefined.
+fn cloud_smoothstep2(lo: vec2<f32>, hi: vec2<f32>, x: vec2<f32>) -> vec2<f32> {
+    let t = clamp((x - lo) / max(hi - lo, vec2<f32>(1e-4)), vec2<f32>(0.0), vec2<f32>(1.0));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// The coverage map's two layers at `xz` with the weather's cover applied.
+fn cloud_map_coverage(cov_tex: texture_2d<f32>, samp: sampler, xz: vec2<f32>, tiles_per_metre: f32,
+                      lod: f32, cover: f32) -> vec2<f32> {
+    var c = textureSampleLevel(cov_tex, samp, xz * tiles_per_metre, lod).rg;
+    if (cover >= 0.0) { c = c + (cover - CLOUD_FAIR_COVER); }
+    return c;
+}
+
+// Uv of the height LUT's `column` at `h` (0 at the base of the cloud band, 1
+// at its top), on texel centres: a column never blends into the next, and the
+// top and bottom rows are reached exactly.
+fn cloud_lut_uv(h: f32, column: f32, size: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        (clamp(column, 0.0, size.x - 1.0) + 0.5) / size.x,
+        (clamp(h, 0.0, 1.0) * (size.y - 1.0) + 0.5) / size.y);
+}
+
+// RDR2's coverage through the LUT (slides 14-16): each layer is
+// smoothstep(start + offset, full + offset, coverage), `shape` being
+// g_CloudShape (layer 1 start, full, layer 2 start, full) and `offset` the
+// LUT's at this altitude; an offset of 1 removes the layer there. The layers
+// combine with max.
+fn cloud_map_density(shape: vec4<f32>, lut_rg: vec2<f32>, c: vec2<f32>) -> f32 {
+    let layers = cloud_smoothstep2(shape.xz + lut_rg, shape.yw + lut_rg, c);
+    return max(layers.x, layers.y);
+}
+
+// GROUND, under the volumetric clouds: how much sun a world point keeps
+// (1 = full sun), as `cloud_shadow_at_weather` but read from the cloud shadow
+// map. That map (`cloud_shadow_fs` in renderer/shaders/env.rs) holds, for
+// points on the base of the cloud band, the clouds' transmittance toward the
+// sun, marched through the same density the sky draws. A world point is
+// carried up its sun ray to the base and reads it there.
+//
+// `params`: x unused, y = band base (m), z = 1 / the map's extent (m).
+// `origin`: xy = world xz of the map's centre, on the band base.
+fn cloud_shadow_from_map(world_pos: vec3<f32>, sun_dir: vec3<f32>, cp: vec4<f32>, cover: f32,
+                         params: vec4<f32>, origin: vec4<f32>,
+                         shadow_map: texture_2d<f32>, samp: sampler) -> f32 {
+    let strength = max(cp.x, smoothstep(0.35, 0.9, cover) * 0.94);
+    if (strength <= 0.0) { return 1.0; }
+    // Sun on the horizon: the ray runs nearly parallel to the band and its
+    // crossing shoots off to infinity. Fade the effect out as the sun sets.
+    let up = sun_dir.y;
+    if (up <= 0.02) { return 1.0; }
+    let uv = (cloud_deck_hit(world_pos, sun_dir, params.y) - origin.xy) * params.z + 0.5;
+    // Past the map there is no shadow; fade to that over its outer tenth.
+    let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+    if (edge >= 0.5) { return 1.0; }
+    let reach = 1.0 - smoothstep(0.4, 0.5, edge);
+    let transmittance = textureSampleLevel(shadow_map, samp, uv, 0.0).r;
+    return 1.0 - (1.0 - transmittance) * reach * strength * smoothstep(0.02, 0.20, up);
+}

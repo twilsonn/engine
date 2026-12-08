@@ -593,6 +593,7 @@ impl Renderer {
     pub fn material_system_begin_frame(&mut self, time_seconds: f32, delta_time: f32) {
         self.lighting_uniforms.wind = [self.wind[0], self.wind[1], self.wind[2], time_seconds];
         self.lighting_uniforms.cloud = self.cloud_params;
+        self.place_cloud_shadow_map();
         self.lighting_uniforms.weather = self.weather_params;
         self.lighting_uniforms.frame_misc[0] = delta_time;
         let screen_w = self.pipeline_size().0 as f32;

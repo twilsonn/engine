@@ -1533,6 +1533,8 @@ pub struct Renderer {
     /// The game's 2D cloud maps (coverage, height LUT, displacement), bound
     /// next to the noise; placeholders until it binds some.
     cloud_maps: cloud_maps::CloudMaps,
+    /// The volumetric clouds' shadow on the ground (volumetric_clouds.rs).
+    cloud_shadow_map: volumetric_clouds::CloudShadowMap,
     /// [debug view, tiles per metre] in `SkyUniforms::quality.yz`: 0 off,
     /// 1 coverage, 2 height LUT, 3 displacement; how many coverage-map tiles
     /// span a metre.
@@ -2468,6 +2470,8 @@ impl Renderer {
         // Shadow map needs to be created before the lighting bind
         // group since the bind group binds the shadow depth view.
         let shadow_map = crate::shadows::ShadowMap::new(&device, Vertex3D::desc(), &joint_layout);
+        // And the clouds' shadow map, which the lighting group binds.
+        let cloud_shadow_map = volumetric_clouds::CloudShadowMap::new(&device, &queue);
 
         let lighting_bind_group = lighting::create_lighting_bind_group(
             &device,
@@ -2480,6 +2484,7 @@ impl Renderer {
                 brdf_lut_sampler: &brdf_lut_sampler,
                 shadow_map: &shadow_map,
                 froxel: froxel.as_ref(),
+                cloud_shadow_map: &cloud_shadow_map,
             },
             &scene_env_default_view,
             &scene_env_default_view,
@@ -8717,6 +8722,7 @@ impl Renderer {
             volumetric_cloud_quality: volumetric_clouds::quality_uniform(1.0),
             cloud_noise,
             cloud_maps,
+            cloud_shadow_map,
             cloud_map_view: [0.0, 1.0 / 32000.0],
             cloud_shape: cloud_maps::DEFAULT_CLOUD_SHAPE,
             cloud_displacement: [400.0, 1.0 / 5000.0],
@@ -12089,7 +12095,12 @@ impl Renderer {
                 0.0,
             ],
             shape: self.cloud_shape,
-            displace: [self.cloud_displacement[0], self.cloud_displacement[1], 0.0, 0.0],
+            displace: [
+                self.cloud_displacement[0],
+                self.cloud_displacement[1],
+                self.cloud_shadow_map.origin[0],
+                self.cloud_shadow_map.origin[1],
+            ],
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

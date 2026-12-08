@@ -26,6 +26,10 @@
 //! they share its uniforms, LUTs and noise (group 0); this module owns group
 //! 1, the temporal targets.
 //!
+//! 3. `cloud_shadow` marches the clouds' transmittance toward the sun into a
+//!    top-down map round the camera ([`CloudShadowMap`]), which the ground's
+//!    cloud shadow reads (lighting group 1).
+//!
 //! Geometry still draws over the clouds, as it does over the sky: clouds in
 //! front of buildings need the scene's depth, which is a later step.
 
@@ -54,6 +58,94 @@ pub(super) struct CloudTemporalUniforms {
     pub(super) params: [f32; 4],
 }
 
+/// Texels a side of the cloud shadow map (`CLOUD_SHADOW_SIZE` in the sky
+/// shader).
+pub(super) const SHADOW_MAP_SIZE: u32 = 256;
+/// Metres of the band's base the map spans (`CLOUD_SHADOW_EXTENT`): 31 m a
+/// texel, finer than the clouds' noise (78 m), and 4 km of shadow each way.
+pub(super) const SHADOW_MAP_EXTENT: f32 = 8000.0;
+/// Transmittance toward the sun, 1 = no cloud.
+const SHADOW_MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+/// The band's base is 40% of its thickness below the deck height
+/// (`vc_base` in the sky shader).
+const BAND_BELOW_DECK: f32 = 0.4;
+
+/// The clouds' shadow on the ground: their transmittance toward the sun, per
+/// point of the band's base, round the camera. Drawn each frame the
+/// volumetric clouds are; the lighting group binds it, so it lives as long as
+/// the renderer and starts out clear (1 everywhere).
+pub(super) struct CloudShadowMap {
+    /// Kept for its view.
+    _texture: wgpu::Texture,
+    pub(super) view: wgpu::TextureView,
+    /// Linear, clamped: the ground fades the shadow out before the edge.
+    pub(super) sampler: wgpu::Sampler,
+    /// World xz of the map's centre on the band's base, this frame.
+    pub(super) origin: [f32; 2],
+}
+
+impl CloudShadowMap {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let size = wgpu::Extent3d { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cloud_shadow_map"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_MAP_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let one = half::f16::from_f32(1.0).to_le_bytes();
+        let clear: Vec<u8> = one.iter().copied().cycle().take((SHADOW_MAP_SIZE * SHADOW_MAP_SIZE * 2) as usize).collect();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &clear,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(SHADOW_MAP_SIZE * 2),
+                rows_per_image: Some(SHADOW_MAP_SIZE),
+            },
+            size,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("cloud_shadow_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self { _texture: texture, view, sampler, origin: [0.0; 2] }
+    }
+}
+
+/// The map's centre for a camera at `cam` under a sun toward `sun`: where
+/// the camera's sun ray crosses the band's base at `base_y`, so the ground in
+/// view sits in its middle. Snapped to whole texels: a map that slid with the
+/// camera would resample the clouds at new points each frame and its shadows
+/// would shimmer. A sun on the horizon (no shadow anyway) keeps it over the
+/// camera.
+pub(super) fn shadow_map_origin(cam: [f32; 3], sun: [f32; 3], base_y: f32) -> [f32; 2] {
+    let (mut x, mut z) = (cam[0], cam[2]);
+    if sun[1] > 0.02 {
+        let t = (base_y - cam[1]) / sun[1];
+        x += sun[0] * t;
+        z += sun[2] * t;
+    }
+    let texel = SHADOW_MAP_EXTENT / SHADOW_MAP_SIZE as f32;
+    [(x / texel).round() * texel, (z / texel).round() * texel]
+}
+
 struct Targets {
     /// The history's size; the march target is half of it.
     size: (u32, u32),
@@ -73,6 +165,7 @@ pub(super) struct VolumetricClouds {
     sampler: wgpu::Sampler,
     march_pipeline: LazyRenderPipeline,
     resolve_pipeline: LazyRenderPipeline,
+    shadow_pipeline: LazyRenderPipeline,
     targets: Option<Targets>,
     frame: u32,
     /// The history written this frame (0 or 1).
@@ -212,12 +305,20 @@ impl VolumetricClouds {
             "cloud_resolve_fs",
             &[target(COLOR_FORMAT)],
         );
+        // Reads only group 0, like the march.
+        let shadow_pipeline = pipeline(
+            "cloud_shadow_pipeline",
+            &march_layout,
+            "cloud_shadow_fs",
+            &[target(SHADOW_MAP_FORMAT)],
+        );
         Self {
             bgl,
             uniform_buffer,
             sampler,
             march_pipeline,
             resolve_pipeline,
+            shadow_pipeline,
             targets: None,
             frame: 0,
             current: 0,
@@ -314,6 +415,25 @@ impl VolumetricClouds {
 }
 
 impl Renderer {
+    /// The clouds' shadow map is drawn this frame: the volumetric clouds are
+    /// on, and so is the procedural sky that draws them.
+    fn cloud_shadow_map_drawn(&self) -> bool {
+        self.procedural_sky_enabled && self.volumetric_clouds[0] > 0.5
+    }
+
+    /// Centre the clouds' shadow map on the ground in view and tell the
+    /// lighting where it is (`Lighting::cloud_shadow`, `cloud_shadow_origin`).
+    /// Once a frame, after the camera and the sun are set and before the
+    /// lighting is uploaded.
+    pub(super) fn place_cloud_shadow_map(&mut self) {
+        let base = self.cloud_params[1] - BAND_BELOW_DECK * self.volumetric_clouds[1];
+        let origin = shadow_map_origin(self.current_camera_pos, self.sun_direction, base);
+        self.cloud_shadow_map.origin = origin;
+        let drawn = if self.cloud_shadow_map_drawn() { 1.0 } else { 0.0 };
+        self.lighting_uniforms.cloud_shadow = [drawn, base, 1.0 / SHADOW_MAP_EXTENT, 0.0];
+        self.lighting_uniforms.cloud_shadow_origin = [origin[0], origin[1], 0.0, 0.0];
+    }
+
     /// Before the scene pass, with the procedural sky on: march and resolve
     /// the volumetric clouds, and make group 1 ready for the sky. With the
     /// clouds off only a 1x1 placeholder is kept, so the sky pipeline's
@@ -419,6 +539,33 @@ impl Renderer {
         }
         profiler.end("cloud_resolve");
 
+        // Its centre was placed with this frame's lighting
+        // (`place_cloud_shadow_map`) and reached the sky's uniforms above.
+        profiler.begin("cloud_shadow");
+        {
+            let ts = profiler.pass_timestamp_writes("cloud_shadow");
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cloud_shadow"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.cloud_shadow_map.view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&vc.shadow_pipeline);
+            pass.set_bind_group(0, &self.procedural_sky_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        profiler.end("cloud_shadow");
+
         vc.prev_basis = basis;
         vc.history_valid = true;
     }
@@ -463,6 +610,35 @@ mod tests {
         let resolve = shader_fn("cloud_resolve_fs");
         assert!(!resolve.contains("return clipped;"));
         assert!(resolve.contains("vc_box_distance("));
+    }
+
+    #[test]
+    fn the_shadow_map_sits_where_the_cameras_sun_ray_meets_the_band() {
+        let texel = SHADOW_MAP_EXTENT / SHADOW_MAP_SIZE as f32;
+        // Sun overhead: straight above the camera, on a whole texel.
+        let o = shadow_map_origin([100.0, 5.0, -40.0], [0.0, 1.0, 0.0], 1120.0);
+        assert_eq!(o, [(100.0 / texel).round() * texel, (-40.0 / texel).round() * texel]);
+        // Sun 45 degrees up toward +x: the base (1115 m up) is 1115 m that way.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let o = shadow_map_origin([0.0, 5.0, 0.0], [s, s, 0.0], 1120.0);
+        assert!((o[0] - 1115.0).abs() <= texel * 0.5 + 1e-3, "{o:?}");
+        assert_eq!(o[1], 0.0);
+        // Moving the camera less than half a texel leaves it in place.
+        assert_eq!(
+            shadow_map_origin([1.0, 5.0, 2.0], [0.0, 1.0, 0.0], 1120.0),
+            shadow_map_origin([3.0, 5.0, -4.0], [0.0, 1.0, 0.0], 1120.0)
+        );
+    }
+
+    #[test]
+    fn the_shadow_map_shader_matches_its_texture_and_the_band() {
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        assert!(src.contains(&format!("const CLOUD_SHADOW_SIZE: f32 = {}.0;", SHADOW_MAP_SIZE)));
+        assert!(src.contains(&format!("const CLOUD_SHADOW_EXTENT: f32 = {:.1};", SHADOW_MAP_EXTENT)));
+        assert!(shader_fn("vc_base").contains(&format!("u.cloud.y - {BAND_BELOW_DECK} * u.volume.y")));
+        // The clouds' own density, centred on the uniforms' map centre.
+        let shadow = shader_fn("cloud_shadow_fs");
+        assert!(shadow.contains("vc_density(") && shadow.contains("u.displace.zw"));
     }
 
     #[test]

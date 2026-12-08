@@ -279,6 +279,14 @@ pub(super) struct LightingUniforms {
     /// wet surfaces are, 0 to 1. zw reserved. Appended last so existing field
     /// offsets stay stable.
     pub(super) weather: [f32; 4],
+    /// The ground's cloud shadow under the volumetric clouds
+    /// (`cloud_shadow_from_map` in common/clouds.wgsl): x = 1 when the
+    /// clouds' shadow map is drawn this frame (else the flat deck's
+    /// procedural field is read), y = cloud band base (m), z = 1 / the
+    /// map's extent (m). Appended last so existing field offsets stay stable.
+    pub(super) cloud_shadow: [f32; 4],
+    /// xy = world xz of the cloud shadow map's centre, on the band base.
+    pub(super) cloud_shadow_origin: [f32; 4],
 }
 
 impl LightingUniforms {
@@ -308,6 +316,8 @@ impl LightingUniforms {
             cloud: [0.0, 420.0, 0.0035, 8.0],
             frame_misc: [0.0; 4],
             weather: [-1.0, 0.0, 0.0, 0.0],
+            cloud_shadow: [0.0; 4],
+            cloud_shadow_origin: [0.0; 4],
         }
     }
 }
