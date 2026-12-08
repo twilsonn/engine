@@ -113,6 +113,7 @@ declare function bloom_set_color_grade_strength(strength: number): number;
 declare function bloom_write_color_grade_neutral(path: number, size: number): number;
 declare function bloom_set_auto_exposure_key(key: number): number;
 declare function bloom_set_auto_exposure_rate(rate: number): number;
+declare function bloom_set_volumetric_clouds(on: number, thickness: number, density: number, detail: number): number;
 declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
 declare function bloom_set_auto_exposure_range(min: number, max: number): number;
 declare function bloom_set_ssao_enabled(on: number): number;
@@ -1084,6 +1085,19 @@ export function setAutoExposureKey(key: number): boolean {
 /** Auto-exposure adaptation rate per frame (0 = frozen, ~0.05 smooth, 1 = instant). */
 export function setAutoExposureRate(rate: number): boolean {
   return bloom_set_auto_exposure_rate(rate) !== 0;
+}
+
+/**
+ * Volumetric clouds: draw the cloud deck (setCloudShadows, setWeather) as a
+ * ray-marched layer `thickness` metres deep, with real thickness, sun-lit
+ * edges and a body you can fly into, instead of a flat plane. The deck
+ * height stays where the ground's cloud shadow is taken, 40% of the way up
+ * the layer, so shadows still land under their clouds. `density` scales the
+ * opacity (1 = cumulus); `detail` (0..1) erodes the edges into wisps.
+ * Off by default.
+ */
+export function setVolumetricClouds(on: boolean, thickness: number = 600, density: number = 1, detail: number = 1): boolean {
+  return bloom_set_volumetric_clouds(on ? 1 : 0, thickness, density, detail) !== 0;
 }
 
 /**

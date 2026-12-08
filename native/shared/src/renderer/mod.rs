@@ -61,6 +61,7 @@ pub fn build_cooked_color_mip_chain(
 }
 mod capability_api;
 mod card_capture_pass;
+mod cloud_noise;
 use card_capture_pass::CardCaptureDraw;
 mod color_grade;
 mod draw2d;
@@ -1520,6 +1521,11 @@ pub struct Renderer {
     /// them. See `common/clouds.wgsl`.
     cloud_params: [f32; 4],
     weather_params: [f32; 4],
+    /// Volumetric cloud layer, as `SkyUniforms::volume`. Off by default.
+    volumetric_clouds: [f32; 4],
+    /// The 3D noise the volumetric layer is shaped by, bound to the
+    /// procedural sky. Baked once at startup.
+    _cloud_noise: cloud_noise::CloudNoise,
     /// EN-043 — last frame's transform hash per static shadow caster, keyed by its
     /// stable identity. A caster whose transform CHANGED since last frame is
     /// promoted to the dynamic set instead of being left in the static set with a
@@ -3151,6 +3157,34 @@ impl Renderer {
                         },
                         count: None,
                     },
+                    // Volumetric clouds: shape and detail noise, and their
+                    // repeat sampler (`cloud_noise.rs`).
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
         let procedural_sky_pl_layout =
@@ -3240,6 +3274,7 @@ impl Renderer {
                 cache: None,
             },
         );
+        let cloud_noise = cloud_noise::CloudNoise::new(&device, &queue);
         let procedural_sky_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("procedural_sky_bg"),
             layout: &procedural_sky_bgl,
@@ -3263,6 +3298,18 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&atmosphere_transmittance_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&cloud_noise.shape_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&cloud_noise.detail_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&cloud_noise.sampler),
                 },
             ],
         });
@@ -8650,6 +8697,8 @@ impl Renderer {
             // is not the engine's call to make.
             cloud_params: [0.0, 420.0, 0.0035, 8.0],
             weather_params: [-1.0, 0.0, 0.0, 0.0],
+            volumetric_clouds: [0.0, 600.0, 1.0, 1.0],
+            _cloud_noise: cloud_noise,
             shadow_caster_tf: std::collections::HashSet::new(),
             foliage_wind: std::collections::HashMap::new(),
             foliage_shadow_motion: false,
@@ -9373,6 +9422,21 @@ impl Renderer {
             cloud_cover.min(1.0)
         };
         self.weather_params = [cover, wetness.clamp(0.0, 1.0), 0.0, 0.0];
+    }
+
+    /// Volumetric cloud layer: the cloud deck drawn as a ray-marched volume
+    /// `thickness` metres deep instead of a flat plane. The deck height stays
+    /// where its ground shadow is taken, 40% of the way up the layer, so
+    /// the shadows keep landing under the clouds that cast them. `density`
+    /// scales how opaque it is (1 = cumulus) and `detail` how much the edges
+    /// are eroded into wisps (0..1).
+    pub fn set_volumetric_clouds(&mut self, enabled: bool, thickness: f32, density: f32, detail: f32) {
+        self.volumetric_clouds = [
+            if enabled { 1.0 } else { 0.0 },
+            thickness.max(10.0),
+            density.max(0.0),
+            detail.clamp(0.0, 1.0),
+        ];
     }
 
     pub fn set_cloud_shadows(
@@ -11387,6 +11451,7 @@ impl Renderer {
             intensity: [intensity, time, self.weather_params[0], 0.0],
             cloud: self.cloud_params,
             wind: self.lighting_uniforms.wind,
+            volume: [0.0; 4],
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -11895,6 +11960,7 @@ impl Renderer {
             ],
             cloud: self.cloud_params,
             wind: self.lighting_uniforms.wind,
+            volume: self.volumetric_clouds,
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

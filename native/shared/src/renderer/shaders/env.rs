@@ -195,6 +195,18 @@ mod tests {
         // Clouds take their colour from the atmosphere at dusk.
         assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn cloud_sun_tint"));
         assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn cloud_sky_ambient"));
+        // And can draw the deck as a volume.
+        assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn vc_march"));
+        // The uniform block the shader reads is the one the renderer writes.
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("SkyUniforms"))
+            .expect("procedural sky declares SkyUniforms");
+        assert_eq!(
+            ty.inner.size(module.to_ctx()) as usize,
+            std::mem::size_of::<crate::renderer::types::SkyUniforms>()
+        );
     }
 }
 
@@ -736,6 +748,7 @@ struct SkyUniforms {
     intensity: vec4<f32>, // x = scene-wide intensity multiplier, y = time (s), z = weather cloud cover (< 0 = unset)
     cloud:    vec4<f32>,  // x = shadow strength, y = deck height, z = scale, w = drift speed
     wind:     vec4<f32>,  // xy = wind direction in the XZ plane
+    volume:   vec4<f32>,  // x = volumetric on, y = thickness (m), z = density, w = detail
 };
 
 struct SunUniforms {
@@ -748,6 +761,9 @@ struct SunUniforms {
 @group(0) @binding(2) var lut_samp: sampler;
 @group(0) @binding(3) var<uniform> sun_u: SunUniforms;
 @group(0) @binding(4) var transmittance_lut: texture_2d<f32>;
+@group(0) @binding(5) var cloud_shape_tex: texture_3d<f32>;
+@group(0) @binding(6) var cloud_detail_tex: texture_3d<f32>;
+@group(0) @binding(7) var cloud_noise_samp: sampler;
 
 const PI: f32 = 3.14159265;
 const GROUND_R: f32 = 6360.0;
@@ -819,6 +835,157 @@ fn cloud_sky_ambient(sun_dir: vec3<f32>) -> vec3<f32> {
     return (zenith + glow) * 0.5;
 }
 
+// --- Volumetric cloud layer ---------------------------------------------------
+//
+// The same deck, given depth. Each column's coverage is still the one 2D field
+// (`cloud_density_weather`) that the ground's shadows read; the 3D noise only
+// shapes the column (Schneider's Nubis model): a rounded base, tops that rise
+// as the sky closes, and edges eroded into wisps. The deck height is 40% of
+// the way up the slab, where the cloud is densest, so the ground's shadow,
+// taken there, still lands under the cloud that casts it.
+
+const VC_SIGMA: f32 = 0.07;        // extinction per metre at density 1 (cumulus)
+const VC_STEPS: i32 = 80;
+const VC_LIGHT_STEPS: i32 = 6;
+const VC_MAX_DIST: f32 = 30000.0;  // nothing is marched beyond this
+const VC_MAX_SPAN: f32 = 4000.0;   // longest stretch of slab one ray marches: near the horizon
+                                   // a longer one gets steps too coarse for the shapes
+const VC_FADE: f32 = 12000.0;      // distance haze over the clouds (until aerial perspective)
+const VC_SUN: f32 = 4.0;           // sunlight on the clouds, relative to the flat deck's lit white
+
+fn vc_remap(v: f32, lo: f32, hi: f32) -> f32 {
+    return clamp((v - lo) / max(hi - lo, 1e-4), 0.0, 1.0);
+}
+
+fn vc_base() -> f32 {
+    return u.cloud.y - 0.4 * u.volume.y;
+}
+
+// Density (0..1 x the density setting) at world point `p`. `detail` adds the
+// edge erosion; the light march leaves it out.
+fn vc_density(p: vec3<f32>, cover: f32, detail: bool) -> f32 {
+    let thick = u.volume.y;
+    let h = (p.y - vc_base()) / thick;
+    if (h <= 0.0 || h >= 1.0) { return 0.0; }
+    let cov = cloud_density_weather(p.xz, u.wind.xy, u.intensity.y, u.cloud, cover);
+    if (cov <= 0.02) { return 0.0; }
+    // Rounded base; tops rise with the weather's cover, so fair-weather
+    // puffs stay squat (wider than tall) and an overcast fills the slab.
+    // Within that, a column's edge is lower than its core. The default deck
+    // (cover < 0) is fair weather.
+    var sky_cover = cover;
+    if (sky_cover < 0.0) { sky_cover = 0.3; }
+    let top = mix(0.3, 1.0, clamp(sky_cover, 0.0, 1.0)) * mix(0.6, 1.0, cov);
+    let profile = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(top * 0.5, top, h));
+    let drift = cloud_drift(u.wind.xy, u.intensity.y, u.cloud.w);
+    let q = p - vec3<f32>(drift.x, 0.0, drift.y);
+    // One shape tile spans about four clouds (1/cloud.z is one cloud).
+    let sn = textureSampleLevel(cloud_shape_tex, cloud_noise_samp, q * (u.cloud.z * 0.25), 0.0);
+    let wfbm = sn.g * 0.625 + sn.b * 0.25 + sn.a * 0.125;
+    let shape = vc_remap(sn.r, wfbm - 1.0, 1.0);
+    var d = vc_remap(shape * profile, 1.0 - cov, 1.0);
+    if (d <= 0.0) { return 0.0; }
+    if (detail && u.volume.w > 0.0) {
+        let dn = textureSampleLevel(cloud_detail_tex, cloud_noise_samp, q * (u.cloud.z * 2.0), 0.0).rgb;
+        let dfbm = dn.r * 0.625 + dn.g * 0.25 + dn.b * 0.125;
+        // Wispy underneath, billowing on top.
+        let erode = mix(dfbm, 1.0 - dfbm, clamp(h * 3.0, 0.0, 1.0));
+        d = vc_remap(d, erode * 0.35 * u.volume.w, 1.0);
+    }
+    return d * u.volume.z;
+}
+
+fn vc_hg(cos_t: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1e-4), 1.5));
+}
+
+// Two lobes, scaled so an isotropic phase is 1: the forward lobe is the
+// silver lining round a cloud with the sun behind it. `c` shrinks both for
+// the multiple-scattering octaves, which spread the light out.
+fn vc_phase(cos_t: f32, c: f32) -> f32 {
+    return 4.0 * PI * mix(vc_hg(cos_t, 0.8 * c), vc_hg(cos_t, -0.3 * c), 0.7);
+}
+
+struct VcResult {
+    scattered: vec3<f32>,
+    transmittance: f32,
+    depth: f32,  // transmittance-weighted distance to the cloud, 0 if none
+};
+
+// March the slab along `dir` from `cam`, wherever the camera is: below it,
+// inside it or above it.
+fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
+            sun_rad: vec3<f32>, ambient: vec3<f32>, jitter: f32) -> VcResult {
+    var res: VcResult;
+    res.scattered = vec3<f32>(0.0);
+    res.transmittance = 1.0;
+    res.depth = 0.0;
+    let thick = u.volume.y;
+    let base = vc_base();
+    let top = base + thick;
+    var t0 = 0.0;
+    var t1 = 0.0;
+    if (abs(dir.y) < 1e-4) {
+        if (cam.y <= base || cam.y >= top) { return res; }
+        t1 = VC_MAX_DIST;
+    } else {
+        let ta = (base - cam.y) / dir.y;
+        let tb = (top - cam.y) / dir.y;
+        t0 = max(min(ta, tb), 0.0);
+        t1 = min(max(ta, tb), VC_MAX_DIST);
+    }
+    t1 = min(t1, t0 + VC_MAX_SPAN);
+    if (t1 <= t0) { return res; }
+
+    let dt = (t1 - t0) / f32(VC_STEPS);
+    let cos_t = dot(dir, sun_dir);
+    let light_step = thick * 0.5 / f32(VC_LIGHT_STEPS);
+    var t = t0 + dt * jitter;
+    var weight = 0.0;
+    for (var i = 0; i < VC_STEPS; i = i + 1) {
+        let p = cam + dir * t;
+        let d = vc_density(p, cover, true);
+        if (d > 0.0) {
+            // Optical depth toward the sun: the cloud's own shadow.
+            var od = 0.0;
+            for (var j = 0; j < VC_LIGHT_STEPS; j = j + 1) {
+                let lp = p + sun_dir * (light_step * (f32(j) + 0.5));
+                od = od + vc_density(lp, cover, false) * VC_SIGMA * light_step;
+            }
+            // Multiple scattering (Wrenninge): octaves that reach further into
+            // the cloud with less light and a broader phase.
+            var sun_s = 0.0;
+            var a = 1.0;
+            var b = 1.0;
+            var c = 1.0;
+            for (var k = 0; k < 3; k = k + 1) {
+                sun_s = sun_s + a * vc_phase(cos_t, c) * exp(-od * b);
+                a = a * 0.5;
+                b = b * 0.5;
+                c = c * 0.5;
+            }
+            let sigma = d * VC_SIGMA;
+            // Powder: the dark edges of a cloud seen away from the sun.
+            let powder = mix(1.0 - exp(-sigma * 60.0), 1.0, 0.5 + 0.5 * cos_t);
+            let h = clamp((p.y - base) / thick, 0.0, 1.0);
+            let lum = sun_rad * sun_s * powder + ambient * mix(0.55, 1.15, h);
+            // Energy-conserving step (Hillaire): what this step scatters is
+            // what it takes out of the ray.
+            let step_t = exp(-sigma * dt);
+            let absorbed = res.transmittance * (1.0 - step_t);
+            res.scattered = res.scattered + lum * absorbed;
+            res.depth = res.depth + t * absorbed;
+            weight = weight + absorbed;
+            res.transmittance = res.transmittance * step_t;
+            if (res.transmittance < 0.01) { break; }
+        }
+        t = t + dt;
+    }
+    if (weight > 0.0) { res.depth = res.depth / weight; }
+    return res;
+}
+
 struct SkyOut {
     @location(0) color: vec4<f32>,
     @location(1) material: vec2<f32>,
@@ -870,29 +1037,58 @@ fn sky_fs(in: VsOut) -> SkyOut {
     // sliding along pinned to the camera.
     let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
     let cover = u.intensity.z;
+
+    // The light on the clouds, shared by the flat deck and the volume.
+    // Lit from above by what is left of the day: at dusk and at night every
+    // cloud is dark, not only the overcast ceiling below (broken cloud kept
+    // its daytime brightness and glowed against the night sky).
+    let daylight = mix(0.12, 1.0, smoothstep(-0.25, 0.1, sun_dir.y));
+    // Low sun: the shaded side takes the sky's light and the sunlit side
+    // the sunlight's colour, added on top. A high sun (dusk = 0) gives
+    // exactly the day's mix of white puffs and cool grey shade.
+    let dusk = 1.0 - smoothstep(0.05, 0.35, sun_dir.y);
+    let sun_tint = mix(vec3<f32>(1.0), cloud_sun_tint(sun_dir, u.cloud.y), dusk);
+    // Brighten the reddened sunlight to the square root of its luminance:
+    // the transmittance alone turns sunset clouds dull brown rather than
+    // the glowing orange the eye sees against a darkening sky, and the
+    // root still falls to 0 as the sun leaves the deck.
+    let tint_lum = dot(sun_tint, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // A sun below the deck's horizon (it dips under 1 degree from a few
+    // hundred metres up) lights nothing; the transmittance LUT alone still
+    // returns light for it, which lit night clouds white.
+    let sun_up = smoothstep(-0.03, 0.0, sun_dir.y);
+    let sun_col = sun_tint / sqrt(max(tint_lum, 1e-6)) * sun_up;
+    let shade_grey = vec3<f32>(0.62, 0.66, 0.76);
+    // Slightly brighter than the sky behind; the floor keeps a faint
+    // night deck rather than holes cut out of the dark.
+    let sky_shade = max(cloud_sky_ambient(sun_dir) * u.intensity.x * 1.2, shade_grey * 0.03);
+    let shade = mix(shade_grey * daylight, sky_shade, dusk);
+
+    if (u.volume.x > 0.5) {
+        // Interleaved gradient noise: a per-pixel start offset that turns
+        // step banding into fine grain.
+        let jitter = fract(52.9829189 * fract(0.06711056 * in.clip_pos.x + 0.00583715 * in.clip_pos.y));
+        let vc = vc_march(cam, dir, sun_dir, cover, sun_col * daylight * VC_SUN, shade, jitter);
+        // Far cloud fades into what lies beyond it: the sky under fair
+        // weather, the deck's own grey under a closing one, so an overcast
+        // reaches the horizon instead of leaving a strip of blue below it.
+        let closed = smoothstep(0.55, 0.95, cover);
+        let far_col = mix(radiance, shade, closed);
+        let haze = exp(-vc.depth / VC_FADE);
+        var clouded = mix(far_col, radiance * vc.transmittance + vc.scattered, haze);
+        // Rays that would meet the deck only past the marched range.
+        var beyond = 1.0;
+        let base = vc_base();
+        if (cam.y >= base) {
+            beyond = 0.0;
+        } else if (dir.y > 0.0) {
+            beyond = smoothstep(VC_MAX_DIST * 0.4, VC_MAX_DIST, (base - cam.y) / dir.y);
+        }
+        radiance = mix(clouded, far_col, beyond);
+    } else {
     let cc = cloud_cover_view_weather(cam, dir, sun_dir, u.wind.xy, u.intensity.y, u.cloud, cover);
     if (cc.x > 0.0) {
         let lit = cc.y * cc.y;
-        // Lit from above by what is left of the day: at dusk and at night every
-        // cloud is dark, not only the overcast ceiling below (broken cloud kept
-        // its daytime brightness and glowed against the night sky).
-        let daylight = mix(0.12, 1.0, smoothstep(-0.25, 0.1, sun_dir.y));
-        // Low sun: the shaded side takes the sky's light and the sunlit side
-        // the sunlight's colour, added on top. A high sun (dusk = 0) gives
-        // exactly the day's mix of white puffs and cool grey shade.
-        let dusk = 1.0 - smoothstep(0.05, 0.35, sun_dir.y);
-        let sun_tint = mix(vec3<f32>(1.0), cloud_sun_tint(sun_dir, u.cloud.y), dusk);
-        // Brighten the reddened sunlight to the square root of its luminance:
-        // the transmittance alone turns sunset clouds dull brown rather than
-        // the glowing orange the eye sees against a darkening sky, and the
-        // root still falls to 0 as the sun leaves the deck.
-        let tint_lum = dot(sun_tint, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let sun_col = sun_tint / sqrt(max(tint_lum, 1e-6));
-        let shade_grey = vec3<f32>(0.62, 0.66, 0.76);
-        // Slightly brighter than the sky behind; the floor keeps a faint
-        // night deck rather than holes cut out of the dark.
-        let sky_shade = max(cloud_sky_ambient(sun_dir) * u.intensity.x * 1.2, shade_grey * 0.03);
-        let shade = mix(shade_grey * daylight, sky_shade, dusk);
         let sunlit = (vec3<f32>(2.6, 2.5, 2.35) - shade_grey) * sun_col * daylight;
         var cloud_col = shade + sunlit * lit;
         // A closing sky stops being sunlit puffs: the deck thickens, the sun
@@ -913,6 +1109,7 @@ fn sky_fs(in: VsOut) -> SkyOut {
             cloud_col = mix(cloud_col, ceiling, closed);
         }
         radiance = mix(radiance, cloud_col, cc.x);
+    }
     }
 
     // EN-005 Phase 4 — sub-LSB dither to break up the banding that

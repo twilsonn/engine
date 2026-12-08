@@ -601,6 +601,10 @@ pub(super) struct SkyUniforms {
     /// xy = wind direction in the XZ plane — the clouds drift downwind, the
     /// same way the grass is leaning.
     pub(super) wind: [f32; 4],
+    /// Volumetric cloud layer: x = on (1) / off (0), y = thickness (m),
+    /// z = density multiplier, w = detail erosion (0..1). Off draws the
+    /// flat deck.
+    pub(super) volume: [f32; 4],
 }
 
 // EN-005 Phase 2 — uniforms for the procedural sky path.

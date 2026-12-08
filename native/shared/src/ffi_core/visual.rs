@@ -824,6 +824,16 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_volumetric_clouds  [source: art-direction]
+        // Draw the cloud deck as a ray-marched volume (thickness m, density,
+        // detail erosion 0..1) instead of a flat plane.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_volumetric_clouds(on: f64, thickness: f64, density: f64, detail: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_volumetric_clouds", move || {
+                engine().renderer.set_volumetric_clouds(on != 0.0, thickness as f32, density as f32, detail as f32);
+            })
+        }
+
         // bloom_set_auto_exposure_rates  [source: art-direction]
         // Per-frame adaptation rates for a scene that got brighter (exposure
         // falls) and one that got darker (exposure rises).

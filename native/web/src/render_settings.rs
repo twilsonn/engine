@@ -336,6 +336,12 @@ pub fn bloom_set_auto_exposure_rate(rate: f64) -> f64 {
 }
 
 #[wasm_bindgen]
+pub fn bloom_set_volumetric_clouds(on: f64, thickness: f64, density: f64, detail: f64) -> f64 {
+    engine().renderer.set_volumetric_clouds(on != 0.0, thickness as f32, density as f32, detail as f32);
+    1.0
+}
+
+#[wasm_bindgen]
 pub fn bloom_set_auto_exposure_rates(brighter: f64, darker: f64) -> f64 {
     engine().renderer.set_auto_exposure_rates(brighter as f32, darker as f32);
     1.0
