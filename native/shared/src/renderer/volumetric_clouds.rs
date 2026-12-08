@@ -448,8 +448,11 @@ mod tests {
 
     #[test]
     fn history_is_read_bicubic_by_the_resolve_and_the_sky() {
-        assert!(shader_fn("cloud_resolve_fs").contains("vc_sample_catmull_rom(vc_hist"));
-        assert!(shader_fn("sky_fs").contains("vc_sample_catmull_rom(vc_hist"));
+        // Both through the clamped fetch: the sky's unclamped one rang into
+        // dark rims and coloured fringes at partly covered edges.
+        assert!(shader_fn("vc_sample_history").contains("vc_sample_catmull_rom(vc_hist"));
+        assert!(shader_fn("cloud_resolve_fs").contains("vc_sample_history("));
+        assert!(shader_fn("sky_fs").contains("vc_sample_history("));
         assert!(!shader_fn("cloud_resolve_fs").contains("textureSampleLevel(vc_hist"));
     }
 
@@ -488,6 +491,14 @@ mod tests {
         let density = shader_fn("vc_density");
         assert!(density.contains("surface = surface - (erode - VC_ERODE_MEAN)"));
         assert!(!density.contains("d = vc_remap(d, erode"));
+    }
+
+    #[test]
+    fn march_samples_spread_over_the_pixel() {
+        // Sampling every history pixel at its centre made each one all cloud
+        // or all sky: a staircase on every edge. Each pixel enters the
+        // pattern at its own point, or rows streak.
+        assert!(shader_fn("cloud_march_fs").contains("vc_subpixel_jitter(u.intensity.w, start)"));
     }
 
     #[test]

@@ -1231,6 +1231,28 @@ fn vc_block_offset(frame: f32) -> vec2<i32> {
     return vec2<i32>(0, 1);
 }
 
+// Where within its history pixel the march samples on frame `frame`, in
+// history pixels from the centre (x right, y down): an 8-point Halton (2, 3)
+// pattern, one point per refresh of the pixel (every four frames), entered
+// at a different point (`start`) by each pixel. Always sampling the centre
+// made every pixel all cloud or all sky, so edges were a 2-pixel staircase
+// the blend could not smooth; spread over the pixel, the blended samples see
+// partial cover at an edge and anti-alias it. One point for the whole screen
+// biased the rows refreshed on different frames differently: horizontal
+// streaks through thin cloud.
+fn vc_subpixel_jitter(frame: f32, start: u32) -> vec2<f32> {
+    let n = (((u32(frame) >> 2u) + start) & 7u) + 1u;
+    var h = vec2<f32>(0.0);
+    var f = vec2<f32>(0.5, 1.0 / 3.0);
+    var i = vec2<u32>(n, n);
+    for (var k = 0; k < 4; k = k + 1) {
+        h = h + f * vec2<f32>(i % vec2<u32>(2u, 3u));
+        i = i / vec2<u32>(2u, 3u);
+        f = f / vec2<f32>(2.0, 3.0);
+    }
+    return h - 0.5;
+}
+
 struct CloudMarchOut {
     @location(0) color: vec4<f32>,
     @location(1) depth: f32,
@@ -1245,7 +1267,8 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
     // pixels; move to the centre of the chosen one. A history pixel is half
     // of one here, and the derivatives give one here in NDC (y falls as the
     // row rises, so dpdy is negative, as a step down the rows should be).
-    let o = vec2<f32>(vc_block_offset(u.intensity.w)) - 0.5;
+    let start = u32(vc_pixel_noise(vec2<u32>(in.clip_pos.xy) + vec2<u32>(7919u, 104729u)) * 8.0);
+    let o = vec2<f32>(vc_block_offset(u.intensity.w)) - 0.5 + vc_subpixel_jitter(u.intensity.w, start);
     let ndc = in.ndc + o * vec2<f32>(dpdx(in.ndc.x), dpdy(in.ndc.y)) * 0.5;
     let dir = normalize(u.forward.xyz + ndc.x * u.right.xyz + ndc.y * u.up.xyz);
     let sun_dir = normalize(sun_u.sun.xyz);
@@ -1330,6 +1353,25 @@ fn vc_sample_catmull_rom(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
     let wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
     let c = r / wsum;
     return vec4<f32>(max(c.rgb, vec3<f32>(0.0)), clamp(c.a, 0.0, 1.0));
+}
+
+// The resolved clouds at `uv`, bicubic, clamped to the four texels it lies
+// between. Catmull-Rom overshoots at an edge: in the resolve, which re-reads
+// the history every frame, the repeats grew single pixels into specks; in
+// the sky's upsample, the overshoot in the transmittance left a dark rim
+// round partly covered edges and, channel by channel, coloured fringes.
+fn vc_sample_history(uv: vec2<f32>) -> vec4<f32> {
+    let hist_size = vec2<i32>(textureDimensions(vc_hist));
+    let base_px = vec2<i32>(floor(uv * vec2<f32>(hist_size) - 0.5));
+    var near_lo = vec4<f32>(1e9);
+    var near_hi = vec4<f32>(-1e9);
+    for (var k = 0; k < 4; k = k + 1) {
+        let at = clamp(base_px + vec2<i32>(k & 1, k >> 1u), vec2<i32>(0), hist_size - 1);
+        let c = textureLoad(vc_hist, at, 0);
+        near_lo = min(near_lo, c);
+        near_hi = max(near_hi, c);
+    }
+    return clamp(vc_sample_catmull_rom(vc_hist, uv), near_lo, near_hi);
 }
 
 fn vc_luma(c: vec3<f32>) -> f32 {
@@ -1421,7 +1463,9 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     // fresh samples interpolated on the others. A raw texel holds history
     // pixel 2 * texel + offset, not the corner of its 2x2 block, so the
     // interpolation is shifted by (0.5 - offset) history pixels; unshifted,
-    // the estimate wobbled in a four-frame cycle.
+    // the estimate wobbled in a four-frame cycle. (Each sample's sub-pixel
+    // jitter differs from its neighbours' and averages out, so it is left
+    // out here.)
     var cur = textureLoad(vc_raw, half_px, 0);
     if (!fresh) {
         let hist_size = vec2<f32>(size * 2);
@@ -1443,21 +1487,7 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     if (vc_t.params.y < 0.5 || !on_screen) {
         return cur;
     }
-    // Catmull-Rom sharpens a little, and the history is re-read every
-    // frame: unchecked, the repeats would grow single pixels into specks.
-    // Clamping to the four texels it lies between removes the overshoot
-    // and keeps the sharpness.
-    let hist_size = vec2<i32>(textureDimensions(vc_hist));
-    let base_px = vec2<i32>(floor(uv * vec2<f32>(hist_size) - 0.5));
-    var near_lo = vec4<f32>(1e9);
-    var near_hi = vec4<f32>(-1e9);
-    for (var k = 0; k < 4; k = k + 1) {
-        let at = clamp(base_px + vec2<i32>(k & 1, k >> 1u), vec2<i32>(0), hist_size - 1);
-        let c = textureLoad(vc_hist, at, 0);
-        near_lo = min(near_lo, c);
-        near_hi = max(near_hi, c);
-    }
-    let hist = clamp(vc_sample_catmull_rom(vc_hist, uv), near_lo, near_hi);
+    let hist = vc_sample_history(uv);
     let h = vc_to_clip(hist);
     let m = vc_box_distance(h, centre, extent);
     let clipped = vc_from_clip(centre + (h - centre) / max(m, 1.0));
@@ -1531,7 +1561,7 @@ fn sky_fs(in: VsOut) -> SkyOut {
         // sky behind is dimmed by their transmittance and their light added.
         // Bicubic: a bilinear stretch of the half-resolution history
         // softened every cloud edge.
-        let c = vc_sample_catmull_rom(vc_hist, vc_ndc_to_uv(in.ndc));
+        let c = vc_sample_history(vc_ndc_to_uv(in.ndc));
         radiance = radiance * c.a + c.rgb;
     } else {
     let cc = cloud_cover_view_weather(cam, dir, sun_dir, u.wind.xy, u.intensity.y, u.cloud, cover);
