@@ -442,10 +442,10 @@ mod tests {
 
     #[test]
     fn shape_noise_sits_where_the_cloud_erosion_expects() {
-        // vc_density erodes the coverage by the LUT's softness times this
-        // channel (R, Perlin-Worley). How much of a cumulus base survives
-        // depends on its spread: tuned against a mean near 0.67, as in the
-        // game's baked cloud_shape.
+        // vc_density erodes the coverage by the LUT's softness times one
+        // minus this channel (R, Perlin-Worley: high inside a billow). How
+        // much of a cloud survives depends on its spread: tuned against a
+        // mean near 0.67, as in the game's baked cloud_shape.
         let data = bake(SHAPE_SIZE, shape_texel);
         let n = (data.len() / 4) as f64;
         let mean = data.chunks(4).map(|t| t[0] as f64 / 255.0).sum::<f64>() / n;

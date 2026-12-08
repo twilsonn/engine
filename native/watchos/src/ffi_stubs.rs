@@ -600,6 +600,9 @@
 #[no_mangle] pub extern "C" fn bloom_set_cloud_maps(_p0: f64, _p1: f64, _p2: f64) -> f64 {
     0.0
 }
+#[no_mangle] pub extern "C" fn bloom_set_cloud_weather_mix(_p0: f64, _p1: f64, _p2: f64, _p3: f64) -> f64 {
+    0.0
+}
 #[no_mangle] pub extern "C" fn bloom_set_cloud_map_scale(_p0: f64) -> f64 {
     0.0
 }

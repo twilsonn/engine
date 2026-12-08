@@ -227,8 +227,14 @@ mod tests {
         for needed in ["cloud_coverage_tex", "vc_height_lut(", "u.shape", "cloud_displacement_tex", "u.displace", "cloud_shape_tex"] {
             assert!(body.contains(needed), "vc_density reads {needed}");
         }
+        // Eroded where the noise's billows are not (1 - R), hard enough to
+        // reach through a cloud's body: eroding by R itself kept the creases
+        // between billows and left flat slabs.
+        assert!(body.contains("let n = 1.0 - textureSampleLevel(cloud_shape_tex"), "vc_density erodes by 1 - R");
+        assert!(body.contains("VC_EROSION_GAIN"), "vc_density scales the erosion past the softness");
         // Not the procedural coverage or the warp noise it replaces.
-        for gone in ["cloud_density_weather_raw", "cloud_warp_tex"] {
+        // The weather's mixed strip, not a fixed LUT column.
+        for gone in ["cloud_density_weather_raw", "cloud_warp_tex", "CLOUD_WEATHER_COLUMN"] {
             assert!(!body.contains(gone), "vc_density no longer reads {gone}");
         }
     }
@@ -782,6 +788,8 @@ struct SkyUniforms {
     displace: vec4<f32>,  // x = displacement reach (m), y = displacement-map tiles per
                           // metre; zw = world xz of the cloud shadow map's centre,
                           // on the band base (cloud_shadow_fs)
+    weather:  vec4<f32>,  // xy = the span of the band (0 = base, 1 = top) where the
+                          // weather's LUT strip has any layer; empty when x > y
 };
 
 struct SunUniforms {
@@ -800,8 +808,9 @@ struct SunUniforms {
 @group(0) @binding(8) var cloud_warp_tex: texture_3d<f32>;
 // The game's cloud maps (RDR2's model, renderer/cloud_maps.rs); placeholders
 // until it binds some. Coverage: R/G = layer 1/2, tiles, read through the
-// noise's repeat sampler. Height LUT: a column per weather type, row 0 the
-// base of the cloud band, read through lut_samp (clamped). Displacement:
+// noise's repeat sampler. Height LUT: the weather's column, mixed from the
+// LUT atlas's columns, row 0 the base of the cloud band, read through
+// lut_samp (clamped). Displacement:
 // RGB offsets centred on 0.5, tiles.
 @group(0) @binding(9) var cloud_coverage_tex: texture_2d<f32>;
 @group(0) @binding(10) var cloud_height_lut_tex: texture_2d<f32>;
@@ -960,7 +969,13 @@ const VC_SUN: f32 = 4.8;           // sunlight on the clouds, relative to the fl
 // The noise textures' frequencies (tiles per cloud, 1/cloud.z metres) and
 // sizes (renderer/cloud_noise.rs): together the metres per texel, from which
 // vc_density picks each texture's mip level.
-const VC_SHAPE_FREQ: f32 = 0.25;
+// Shape noise: a tile every 1 / (featureScale x VC_SHAPE_FREQ) metres, 2.5 km
+// at the default scale, so its billows (4 cells a tile) are ~600 m, well
+// under the cloud band's depth. At 0.25 they were 2.5 km, taller than the
+// band, and each cloud was its coverage extruded into a flat slab.
+const VC_SHAPE_FREQ: f32 = 1.0;
+// How far past the LUT's softness the shape noise may erode.
+const VC_EROSION_GAIN: f32 = 2.0;
 const VC_SHAPE_TEXELS: f32 = 128.0;
 const VC_DETAIL_FREQ: f32 = 4.0;
 const VC_DETAIL_TEXELS: f32 = 64.0;
@@ -972,18 +987,19 @@ fn vc_map_uv(xz: vec2<f32>) -> vec2<f32> {
     return xz * u.quality.z;
 }
 
-// The height LUT's `column` (weather type) at `h`, 0 at the base of the cloud
-// band and 1 at its top: on texel centres, so a column never blends into the
-// next and the top and bottom rows are reached exactly.
-fn vc_height_lut(h: f32, column: f32) -> vec4<f32> {
+// The weather's height profile at `h`, 0 at the base of the cloud band and 1
+// at its top. Binding 10 is not the LUT atlas but one column mixed from its
+// columns by the weather's weights (cloud_maps.rs), so a weather change
+// blends. On texel centres, so the top and bottom rows are reached exactly.
+fn vc_height_lut(h: f32) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(cloud_height_lut_tex));
-    return textureSampleLevel(cloud_height_lut_tex, lut_samp, cloud_lut_uv(h, column, size), 0.0);
+    return textureSampleLevel(cloud_height_lut_tex, lut_samp, cloud_lut_uv(h, 0.0, size), 0.0);
 }
 
 // A cloud map drawn over the sky, to check what the game bound. Coverage and
 // displacement are shown where the ray meets the deck plane (above the
-// camera only); the LUT as a strip at the top of the screen, its columns
-// side by side and its base at the bottom.
+// camera only); the weather's mixed LUT column as a strip at the top of the
+// screen, its base at the bottom.
 fn vc_debug_view(radiance: vec3<f32>, ndc: vec2<f32>, cam: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     let mode = u.quality.y;
     // About the daylight sky's own brightness, so the exposure and tonemap
@@ -1006,8 +1022,7 @@ fn vc_debug_view(radiance: vec3<f32>, ndc: vec2<f32>, cam: vec3<f32>, dir: vec3<
         let hi = vec2<f32>(0.2, 0.95);
         if (all(ndc >= lo) && all(ndc <= hi)) {
             let f = (ndc - lo) / (hi - lo);
-            let columns = f32(textureDimensions(cloud_height_lut_tex).x);
-            return vc_height_lut(f.y, floor(f.x * columns)).rgb * gain;
+            return vc_height_lut(f.y).rgb * gain;
         }
         return radiance;
     }
@@ -1019,9 +1034,8 @@ fn vc_base() -> f32 {
     return u.cloud.y - 0.4 * u.volume.y;
 }
 
-// The LUT column, fair cover and layer smoothstep are common/clouds.wgsl's
-// (CLOUD_WEATHER_COLUMN, CLOUD_FAIR_COVER, cloud_map_density), which the
-// ground's shadow reads too.
+// The fair cover and layer smoothstep are common/clouds.wgsl's
+// (CLOUD_FAIR_COVER, cloud_map_density).
 
 // Density (0..1 x the density setting) at world point `p`. `detail` adds the
 // edge erosion; the light march leaves it out. `margin` dilates the shape:
@@ -1045,7 +1059,7 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
     // offset at this altitude; 1 removes the layer there.
     let cov_lod = max(footprint + log2(u.quality.z * f32(textureDimensions(cloud_coverage_tex).x)), 0.0);
     let c = cloud_map_coverage(cloud_coverage_tex, cloud_noise_samp, q.xz, u.quality.z, cov_lod, cover);
-    let lut = vc_height_lut(h, CLOUD_WEATHER_COLUMN);
+    let lut = vc_height_lut(h);
     let d = cloud_map_density(u.shape, lut.rg, c);
     // No coverage, no cloud: the erosion below only takes away, and the
     // probe's margin must not grow cloud out of clear sky.
@@ -1059,14 +1073,20 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
     let qd = q + (vec3<f32>(from_top.r, from_side.g, from_top.b) - 0.5) * (2.0 * u.displace.x);
     // log2(footprint / texel) = footprint + log2(texels per metre).
     let lz = footprint + log2(u.cloud.z);
-    let n = textureSampleLevel(cloud_shape_tex, cloud_noise_samp, qd * (u.cloud.z * VC_SHAPE_FREQ),
+    // Perlin-Worley is high inside a billow, so the erosion takes the
+    // cloud away where it is low: the puffs are the noise's billows. Eroding
+    // by the noise itself kept the creases between billows instead, which
+    // flattened the clouds into slabs.
+    let n = 1.0 - textureSampleLevel(cloud_shape_tex, cloud_noise_samp, qd * (u.cloud.z * VC_SHAPE_FREQ),
         max(lz + log2(VC_SHAPE_FREQ * VC_SHAPE_TEXELS), 0.0)).r;
     // Erosion: the noise, scaled by the LUT's softness, is taken off the
     // coverage and what is left stretched back to 0..1 (Schneider's remap).
     // RDR2's rescale(noise, lut.b, d) read literally, (d - n) / (lut.b - n),
-    // turns the clouds inside out wherever the noise exceeds the softness,
-    // which with this noise (mean 0.67) is most of the cumulus base.
-    let e = lut.b * n;
+    // turns the clouds inside out wherever the noise exceeds the softness.
+    // VC_EROSION_GAIN lets the noise reach through a cloud's body (where
+    // the coverage gives d = 1), not only trim its rim: at most 0.8 of it
+    // left every cloud one solid mass.
+    let e = min(lut.b * VC_EROSION_GAIN, 1.0) * n;
     let stretch = 1.0 / max(1.0 - e, 1e-3);
     var surface = d - e + margin;
     // The detail can still add up to VC_ERODE * VC_ERODE_MEAN.
@@ -1129,8 +1149,11 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     res.transmittance = 1.0;
     res.depth = 0.0;
     let thick = u.volume.y;
-    let base = vc_base();
-    let top = base + thick;
+    // Only the part of the band the weather fills: a thin layer high in a
+    // deep band is reached before VC_MAX_SPAN runs out at low angles.
+    let base = vc_base() + thick * u.weather.x;
+    let top = vc_base() + thick * u.weather.y;
+    if (top <= base) { return res; }
     var t0 = 0.0;
     var t1 = 0.0;
     if (abs(dir.y) < 1e-4) {
@@ -1344,9 +1367,12 @@ fn cloud_shadow_fs(in: VsOut) -> @location(0) vec4<f32> {
     // down the rows, while ndc y grows up them.
     let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
     let base_xz = u.displace.zw + (uv - 0.5) * CLOUD_SHADOW_EXTENT;
-    let start = vec3<f32>(base_xz.x, vc_base(), base_xz.y);
-    // Through the whole band along the sun.
-    let step = u.volume.y / sun_dir.y / f32(CLOUD_SHADOW_STEPS);
+    // Through the part of the band the weather fills (the march's span),
+    // along the sun ray that leaves this point of the base.
+    let span = u.weather.y - u.weather.x;
+    if (span <= 0.0) { return vec4<f32>(1.0); }
+    let start = vec3<f32>(base_xz.x, vc_base(), base_xz.y) + sun_dir * (u.volume.y * u.weather.x / sun_dir.y);
+    let step = u.volume.y * span / sun_dir.y / f32(CLOUD_SHADOW_STEPS);
     // The noise read at the texel's footprint or the step, whichever is wider.
     let texel = CLOUD_SHADOW_EXTENT / CLOUD_SHADOW_SIZE;
     let footprint = log2(max(texel, step));

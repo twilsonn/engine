@@ -2618,6 +2618,16 @@
           "returns": "f64"
         },
         {
+          "name": "bloom_set_cloud_weather_mix",
+          "params": [
+            "f64",
+            "f64",
+            "f64",
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
           "name": "bloom_set_cloud_map_scale",
           "params": [
             "f64"

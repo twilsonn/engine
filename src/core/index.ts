@@ -118,6 +118,7 @@ declare function bloom_set_volumetric_cloud_quality(level: number): number;
 declare function bloom_load_cloud_map(path: number, format: number, width: number, height: number): number;
 declare function bloom_unload_cloud_map(handle: number): number;
 declare function bloom_set_cloud_maps(coverage: number, heightLut: number, displacement: number): number;
+declare function bloom_set_cloud_weather_mix(w0: number, w1: number, w2: number, w3: number): number;
 declare function bloom_set_cloud_map_scale(tileMetres: number): number;
 declare function bloom_set_volumetric_cloud_debug(mode: number): number;
 declare function bloom_set_cloud_shape(layer1Start: number, layer1Full: number, layer2Start: number, layer2Full: number): number;
@@ -1144,10 +1145,24 @@ export function unloadCloudMap(handle: number): boolean {
  * Bind loaded cloud maps to the sky: coverage (R/G = layer 1/2), height LUT
  * (a column per weather type, row 0 = the base of the cloud band) and
  * displacement. 0 binds a placeholder: no coverage, a LUT that removes every
- * layer, no displacement. False (logged) when a handle is not a loaded map.
+ * layer, no displacement. The height LUT must be rgba8unorm and at most 4
+ * columns wide. False (logged) when a handle is not a loaded map or the
+ * LUT is not a LUT.
  */
 export function setCloudMaps(coverage: number, heightLut: number, displacement: number): boolean {
   return bloom_set_cloud_maps(coverage, heightLut, displacement) !== 0;
+}
+
+/**
+ * The weather the volumetric clouds take their height profile from: one
+ * weight per height-LUT column (in the baked LUT: cumulus, altocumulus,
+ * stratus), normalized. The sky reads the columns mixed by these, so a
+ * weather change blends instead of switching (RDR2's 1 x 128 strip). A
+ * weight on a column the bound LUT lacks is dropped. Until set: the first
+ * column. False, logged, when no weight is above 0.
+ */
+export function setCloudWeatherMix(w0: number, w1: number, w2: number, w3: number): boolean {
+  return bloom_set_cloud_weather_mix(w0, w1, w2, w3) !== 0;
 }
 
 /** Metres of ground one coverage-map tile spans (RDR2: 32000). */

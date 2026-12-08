@@ -625,8 +625,13 @@ pub(super) struct SkyUniforms {
     /// adds its per-altitude offset to both of a layer's thresholds.
     pub(super) shape: [f32; 4],
     /// x = how far (m) the displacement map moves the 3D noise lookup,
-    /// y = displacement-map tiles per metre, zw unused.
+    /// y = displacement-map tiles per metre, zw = world xz of the cloud
+    /// shadow map's centre.
     pub(super) displace: [f32; 4],
+    /// xy = the span of the cloud band (fractions of its height, 0 = base)
+    /// where the weather's LUT strip has any layer (`cloud_maps::active_band`;
+    /// empty when x > y); zw unused.
+    pub(super) weather: [f32; 4],
 }
 
 // EN-005 Phase 2 — uniforms for the procedural sky path.

@@ -1232,6 +1232,59 @@ fn ground_cloud_shadow_follows_the_cloud_maps_under_volumetric_clouds() {
 }
 
 #[test]
+fn the_weather_mix_picks_the_height_lut_column_the_clouds_follow() {
+    // A two-column LUT: column 0 lets layer 1 through at every height,
+    // column 1 removes it. Under solid coverage the weather's weights decide
+    // whether there is cloud, and its shadow, at all.
+    let Some(mut eng) = try_engine() else {
+        eprintln!("skip: no GPU adapter");
+        return;
+    };
+    let solid = eng.renderer.load_cloud_map("test_solid", &vec![0xff; 4 * 4 * 4], 1, 4, 4).unwrap();
+    let lut_rows: Vec<u8> = (0..4).flat_map(|_| [0u8, 255, 0, 255, 255, 255, 0, 255]).collect();
+    let lut = eng.renderer.load_cloud_map("test_two_weathers", &lut_rows, 2, 2, 4).unwrap();
+    eng.renderer.set_cloud_shadows(1.0, 1400.0, 0.0004, 0.0);
+    eng.renderer.set_procedural_sky(true, 1.0, 1.0, 0.3);
+    eng.renderer.set_volumetric_clouds(true, 700.0, 1.0, 1.0);
+    let (floor_vertices, floor_indices) = cube_verts(0.5, [0.72, 0.72, 0.72, 1.0]);
+    let floor = eng.scene.create_node();
+    eng.scene.update_geometry(floor, floor_vertices, floor_indices);
+    eng.scene.set_transform(
+        floor,
+        [[30.0, 0.0, 0.0, 0.0], [0.0, 0.2, 0.0, 0.0], [0.0, 0.0, 30.0, 0.0], [0.0, -0.1, 0.0, 1.0]],
+    );
+    eng.renderer.set_cloud_maps(solid, lut, 0).unwrap();
+    let ground = |eng: &mut EngineState, weights: [f32; 4]| {
+        eng.renderer.set_cloud_weather_mix(weights).unwrap();
+        let (w, h, rgba) = render(eng, 3, |eng: &mut EngineState| {
+            let r = &mut eng.renderer;
+            r.set_clear_color(10.0, 14.0, 20.0, 255.0);
+            r.begin_mode_3d(0.0, 6.0, 8.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 50.0, 0.0);
+            r.set_ambient_light(205.0, 215.0, 230.0, 0.1);
+            r.set_directional_light(0.2, 1.0, 0.1, 255.0, 248.0, 235.0, 2.0);
+            r.set_sun_direction(0.2, 1.0, 0.1, 1.0);
+        });
+        centre_mean_rgb(w, h, &rgba)
+    };
+    let cloudy = ground(&mut eng, [1.0, 0.0, 0.0, 0.0]);
+    let clear = ground(&mut eng, [0.0, 1.0, 0.0, 0.0]);
+    // A weight on a column the LUT lacks is dropped: column 1 alone.
+    let dropped = ground(&mut eng, [0.0, 1.0, 1.0, 0.0]);
+    eprintln!("weather mix: column 0 {cloudy:.1}, column 1 {clear:.1}, column 1 + missing {dropped:.1}");
+    assert!(
+        clear - cloudy > 10.0,
+        "the weather weights did not change which LUT column shapes the clouds: \
+         column 0 {cloudy:.1}, column 1 {clear:.1}"
+    );
+    assert!((dropped - clear).abs() < 0.5, "a missing column's weight changed the mix: {dropped:.1} vs {clear:.1}");
+    assert!(eng.renderer.set_cloud_weather_mix([0.0; 4]).is_err(), "all-zero weights were accepted");
+    // A wide map is not a LUT.
+    let wide = eng.renderer.load_cloud_map("test_wide", &vec![0; 8 * 4 * 4], 2, 8, 4).unwrap();
+    let err = eng.renderer.set_cloud_maps(solid, wide, 0).unwrap_err();
+    assert!(err.contains("not a LUT"), "{err}");
+}
+
+#[test]
 fn ground_cloud_shadow_breaks_into_the_clouds_own_puffs() {
     // The coverage map is kilometres across and smooth; the separate clouds
     // are carved out of it by the 3D noise. A shadow read from coverage alone
@@ -1240,8 +1293,11 @@ fn ground_cloud_shadow_breaks_into_the_clouds_own_puffs() {
         eprintln!("skip: no GPU adapter");
         return;
     };
-    // Even coverage 0.65 everywhere: layer 1 half full (it runs 0.5 to 0.8).
-    let half_full = (0.65f32 * 65535.0) as u16;
+    // Even coverage 0.6 everywhere: layer 1 a third full (it runs 0.5 to
+    // 0.8), so the noise leaves separate puffs. At 0.65, with the noise's
+    // ~600 m billows, most of the band was cloud and the puffs stacked
+    // along each sun ray into an almost even shadow.
+    let half_full = (0.6f32 * 65535.0) as u16;
     let coverage: Vec<u8> = (0..4 * 4).flat_map(|_| [half_full.to_le_bytes(), half_full.to_le_bytes()].concat()).collect();
     let map = eng.renderer.load_cloud_map("test_even", &coverage, 1, 4, 4).unwrap();
     // Layer 1 at every height; B = how hard the noise erodes it.

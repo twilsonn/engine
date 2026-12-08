@@ -9490,7 +9490,7 @@ impl Renderer {
     /// Bind the cloud maps the sky reads; 0 binds the placeholder (no
     /// coverage, a LUT that removes every layer, no displacement).
     pub fn set_cloud_maps(&mut self, coverage: u32, height_lut: u32, displacement: u32) -> Result<(), String> {
-        self.cloud_maps.set_bound(coverage, height_lut, displacement)?;
+        self.cloud_maps.set_bound(&self.device, &self.queue, coverage, height_lut, displacement)?;
         self.procedural_sky_bind_group = cloud_maps::procedural_sky_bind_group(
             &self.device,
             &self.procedural_sky_bgl,
@@ -9507,6 +9507,15 @@ impl Renderer {
         Ok(())
     }
 
+    /// The weather the clouds take their height profile from: one weight
+    /// per height-LUT column (cumulus, altocumulus, stratus in the baked
+    /// LUT), normalized. The sky reads a strip mixed from the columns by
+    /// these, so a weather change blends instead of switching. A weight on
+    /// a column the bound LUT lacks is dropped. Until set: the first column.
+    pub fn set_cloud_weather_mix(&mut self, weights: [f32; 4]) -> Result<(), String> {
+        self.cloud_maps.set_weather_mix(&self.queue, weights)
+    }
+
     /// Metres of ground one coverage-map tile spans (RDR2: 32 km).
     pub fn set_cloud_map_scale(&mut self, tile_metres: f32) {
         let tile = if tile_metres.is_finite() { tile_metres.max(1.0) } else { 32000.0 };
@@ -9515,8 +9524,9 @@ impl Renderer {
 
     /// Draw a cloud map over the sky instead of the clouds' look being the
     /// only check that it arrived: 0 off, 1 coverage on the deck plane (R
-    /// red, G green), 2 the height LUT as a strip at the top of the
-    /// screen (base at the bottom), 3 displacement on the deck plane.
+    /// red, G green), 2 the weather's mixed height-LUT column as a strip
+    /// at the top of the screen (base at the bottom), 3 displacement on the
+    /// deck plane.
     pub fn set_volumetric_cloud_debug(&mut self, mode: f32) {
         self.cloud_map_view[0] = if mode.is_finite() { mode.round().clamp(0.0, 3.0) } else { 0.0 };
     }
@@ -11554,6 +11564,7 @@ impl Renderer {
             quality: [0.0; 4],
             shape: [0.0; 4],
             displace: [0.0; 4],
+            weather: [0.0; 4],
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -12101,6 +12112,10 @@ impl Renderer {
                 self.cloud_shadow_map.origin[0],
                 self.cloud_shadow_map.origin[1],
             ],
+            weather: {
+                let [lo, hi] = self.cloud_maps.active_band();
+                [lo, hi, 0.0, 0.0]
+            },
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

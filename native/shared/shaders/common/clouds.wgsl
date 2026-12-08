@@ -232,13 +232,13 @@ fn cloud_shadow_at_weather(world_pos: vec3<f32>, sun_dir: vec3<f32>,
 // (renderer/cloud_maps.rs, `vc_density` in renderer/shaders/env.rs). Textures
 // are passed in, so the shaders that bind them in other groups can share these.
 
-// The height LUT column the clouds read: cumulus, until the game picks the
-// weather (stage 4 of the RDR2 plan).
-const CLOUD_WEATHER_COLUMN: f32 = 0.0;
 // The weather's cloud cover at which the coverage map is used as it is:
 // fair-weather cumulus. More cover adds to the coverage, less takes from it;
 // an unset cover (< 0) leaves it alone.
 const CLOUD_FAIR_COVER: f32 = 0.3;
+// The LUT offsets over which a layer fades out before an offset of 1
+// removes it.
+const CLOUD_LAYER_FADE: f32 = 0.05;
 
 // smoothstep, but a layer whose edges meet (turned off: both at 1 or more)
 // is empty rather than undefined.
@@ -270,7 +270,12 @@ fn cloud_lut_uv(h: f32, column: f32, size: vec2<f32>) -> vec2<f32> {
 // LUT's at this altitude; an offset of 1 removes the layer there. The layers
 // combine with max.
 fn cloud_map_density(shape: vec4<f32>, lut_rg: vec2<f32>, c: vec2<f32>) -> f32 {
-    let layers = cloud_smoothstep2(shape.xz + lut_rg, shape.yw + lut_rg, c);
+    // An offset of 1 removes the layer whatever the coverage: the weather's
+    // cover can lift the coverage past 1 + start, which would otherwise grow
+    // the layer at every altitude. It fades out over the last
+    // CLOUD_LAYER_FADE so the layer has no hard top or bottom.
+    let present = clamp((1.0 - lut_rg) / CLOUD_LAYER_FADE, vec2<f32>(0.0), vec2<f32>(1.0));
+    let layers = cloud_smoothstep2(shape.xz + lut_rg, shape.yw + lut_rg, c) * present;
     return max(layers.x, layers.y);
 }
 

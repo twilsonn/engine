@@ -5,7 +5,10 @@
 //! - coverage: two cloud layers' coverage over the ground, R and G; it tiles.
 //! - height LUT: one column per weather type, one row per altitude in the
 //!   cloud band (row 0 = its base); R/G = each layer's threshold offset,
-//!   B = noise erosion softness.
+//!   B = noise erosion softness. The sky does not bind the LUT itself but a
+//!   one-column strip mixed from its columns by the weather's weights
+//!   (`CloudMaps::set_weather_mix`), as RDR2 copies the active weather's
+//!   column into a 1 x 128 strip so weather changes can blend (slide 16).
 //! - displacement: offsets for the 3D noise lookup, centred on 0.5; it tiles.
 //!
 //! The volumetric clouds take their whole shape from these maps
@@ -134,6 +137,141 @@ struct CloudMap {
     /// Kept for its view.
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Level 0 on the CPU, for a map narrow enough to be a height LUT: the
+    /// weather strip is mixed from it. None for the wide (tiling) maps.
+    lut: Option<LutTexels>,
+}
+
+/// A height LUT's texels: `width` columns of `height` rows, RGBA, x fastest.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct LutTexels {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) texels: Vec<f32>,
+}
+
+/// The most weather columns a height LUT may have, and so the most weights
+/// `set_weather_mix` takes. RDR2's atlas has a column per weather type; a
+/// wider map is a tiling one and keeps no CPU copy.
+pub(super) const MAX_LUT_COLUMNS: usize = 4;
+
+/// The weights until the game sets its own: the LUT's first column alone.
+pub(super) const DEFAULT_WEATHER_MIX: [f32; MAX_LUT_COLUMNS] = [1.0, 0.0, 0.0, 0.0];
+
+/// The weights `set_weather_mix` keeps: each finite and at least 0, summing
+/// to 1. None when none is above 0 (there is nothing to mix).
+pub(super) fn weather_mix_weights(w: [f32; MAX_LUT_COLUMNS]) -> Option<[f32; MAX_LUT_COLUMNS]> {
+    let w = w.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    let sum: f32 = w.iter().sum();
+    if sum <= 0.0 {
+        return None;
+    }
+    Some(w.map(|v| v / sum))
+}
+
+/// The weather strip: one column of `lut.height` rows, RGBA, mixed from
+/// the LUT's columns by their weights. A weight on a column the LUT does
+/// not have is dropped and the rest renormalized; with none left the strip
+/// is the first column.
+///
+/// The layer offsets (R, G) crossfade rather than average: each column's
+/// offset is raised by 1 - min(1, 2w), so its layers grow in over the first
+/// half of its weight and are whole from 0.5 up, and the strip takes the
+/// lowest offset of any column. Halfway between two weathers both are
+/// there. An average (RDR2's lerp of the strip) puts two columns whose
+/// layers sit at different heights at 0.5 everywhere midway, which with the
+/// coverage thresholds is an empty sky: the old clouds dissolve before the
+/// new ones form. The softness (B) and A are the weighted average.
+pub(super) fn mix_strip(lut: &LutTexels, weights: [f32; MAX_LUT_COLUMNS]) -> Vec<f32> {
+    let columns = (lut.width as usize).min(MAX_LUT_COLUMNS);
+    let mut w = [0.0f32; MAX_LUT_COLUMNS];
+    w[..columns].copy_from_slice(&weights[..columns]);
+    let w = weather_mix_weights(w).unwrap_or(DEFAULT_WEATHER_MIX);
+    let width = lut.width as usize;
+    let mut strip = vec![0.0f32; lut.height as usize * 4];
+    for row in 0..lut.height as usize {
+        let out = &mut strip[row * 4..][..4];
+        out[0] = 1.0;
+        out[1] = 1.0;
+        for (column, &weight) in w.iter().enumerate().take(columns) {
+            if weight == 0.0 {
+                continue;
+            }
+            let texel = &lut.texels[(row * width + column) * 4..][..4];
+            let fade = 1.0 - (2.0 * weight).min(1.0);
+            for c in 0..2 {
+                out[c] = out[c].min(texel[c] + fade);
+            }
+            for c in 2..4 {
+                out[c] += texel[c] * weight;
+            }
+        }
+    }
+    strip
+}
+
+/// The span of the cloud band, as fractions of its height (0 = base, 1 =
+/// top), where `strip` lets either layer through: a LUT offset of 1 removes
+/// a layer (the shader fades it out over the last `CLOUD_LAYER_FADE`), and
+/// the strip is read linearly between row centres, so the span reaches to
+/// the next row past each end. `[1, 0]` (empty) when no row has a layer.
+/// The march and the cloud shadow pass clip to it: a thin weather layer high
+/// in a deep band is then reached at low angles, and no step is spent in air
+/// the weather leaves empty.
+pub(super) fn active_band(strip: &[f32]) -> [f32; 2] {
+    let rows = strip.len() / 4;
+    let has_layer = |row: usize| strip[row * 4] < 1.0 || strip[row * 4 + 1] < 1.0;
+    let first = (0..rows).find(|&r| has_layer(r));
+    let last = (0..rows).rev().find(|&r| has_layer(r));
+    match (first, last) {
+        (Some(_), Some(_)) if rows == 1 => [0.0, 1.0],
+        (Some(first), Some(last)) => {
+            let top = (rows - 1) as f32;
+            [first.saturating_sub(1) as f32 / top, (last + 1).min(rows - 1) as f32 / top]
+        }
+        _ => [1.0, 0.0],
+    }
+}
+
+/// The strip's GPU format: a blend between two 8-bit columns needs more
+/// than 8 bits, or a 20-second weather change moves the thresholds in
+/// visible steps.
+const STRIP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+struct Strip {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    height: u32,
+}
+
+fn create_strip(device: &wgpu::Device, height: u32) -> Strip {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cloud_weather_strip"),
+        size: wgpu::Extent3d { width: 1, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: STRIP_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Strip { texture, view, height }
+}
+
+fn write_strip(queue: &wgpu::Queue, strip: &Strip, texels: &[f32]) {
+    let bytes: Vec<u8> = texels.iter().flat_map(|&v| half::f16::from_f32(v).to_le_bytes()).collect();
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &strip.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(strip.height) },
+        wgpu::Extent3d { width: 1, height: strip.height, depth_or_array_layers: 1 },
+    );
 }
 
 fn upload(
@@ -145,6 +283,8 @@ fn upload(
     h: u32,
     level0: Vec<f32>,
 ) -> CloudMap {
+    let lut = (format == RawFormat::Rgba8Unorm && w as usize <= MAX_LUT_COLUMNS)
+        .then(|| LutTexels { width: w, height: h, texels: level0.clone() });
     let levels = mip_chain(level0, w, h, format.channels());
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -175,7 +315,7 @@ fn upload(
         );
     }
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    CloudMap { _texture: texture, view }
+    CloudMap { _texture: texture, view, lut }
 }
 
 /// Which binding a map is bound to.
@@ -190,12 +330,32 @@ pub(super) struct CloudMaps {
     placeholders: [CloudMap; 3],
     /// Handles bound to coverage, LUT and displacement; 0 = placeholder.
     bound: [u32; 3],
+    /// The bound LUT's texels, copied at bind so the strip can be remixed
+    /// after the game unloads the map. The placeholder's when none is bound.
+    bound_lut: LutTexels,
+    /// The weather's weights per LUT column.
+    weights: [f32; MAX_LUT_COLUMNS],
+    /// What binding 10 reads: `bound_lut` mixed by `weights`.
+    strip: Strip,
+    /// `active_band` of the strip.
+    active: [f32; 2],
+}
+
+/// The LUT bound where the game has bound none: one row that removes both
+/// layers.
+fn placeholder_lut() -> LutTexels {
+    LutTexels { width: 1, height: 1, texels: vec![1.0, 1.0, 1.0, 1.0] }
 }
 
 impl CloudMaps {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let one = |label, format, texel: Vec<f32>| upload(device, queue, label, format, 1, 1, texel);
+        let bound_lut = placeholder_lut();
+        let strip = create_strip(device, bound_lut.height);
+        let texels = mix_strip(&bound_lut, DEFAULT_WEATHER_MIX);
+        write_strip(queue, &strip, &texels);
         Self {
+            active: active_band(&texels),
             maps: std::collections::HashMap::new(),
             next_id: 1,
             placeholders: [
@@ -204,6 +364,9 @@ impl CloudMaps {
                 one("cloud_displacement_placeholder", RawFormat::Rgba8Unorm, vec![0.5, 0.5, 0.5, 1.0]),
             ],
             bound: [0; 3],
+            bound_lut,
+            weights: DEFAULT_WEATHER_MIX,
+            strip,
         }
     }
 
@@ -232,18 +395,62 @@ impl CloudMaps {
         self.maps.remove(&id).is_some()
     }
 
-    /// Choose the maps the next bind group binds (0 = placeholder).
-    pub(super) fn set_bound(&mut self, coverage: u32, height_lut: u32, displacement: u32) -> Result<(), String> {
+    /// Choose the maps the next bind group binds (0 = placeholder), and mix
+    /// the new LUT's strip with the current weights.
+    pub(super) fn set_bound(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        coverage: u32,
+        height_lut: u32,
+        displacement: u32,
+    ) -> Result<(), String> {
         for (name, id) in [("coverage", coverage), ("height LUT", height_lut), ("displacement", displacement)] {
             if id != 0 && !self.maps.contains_key(&id) {
                 return Err(format!("{name} handle {id} is not a loaded cloud map"));
             }
         }
+        let lut = if height_lut == 0 {
+            placeholder_lut()
+        } else {
+            self.maps[&height_lut].lut.clone().ok_or_else(|| {
+                format!("height LUT handle {height_lut} is not a LUT: it must be rgba8unorm and at most {MAX_LUT_COLUMNS} columns wide")
+            })?
+        };
         self.bound = [coverage, height_lut, displacement];
+        if lut.height != self.strip.height {
+            self.strip = create_strip(device, lut.height);
+        }
+        self.bound_lut = lut;
+        self.remix(queue);
+        Ok(())
+    }
+
+    fn remix(&mut self, queue: &wgpu::Queue) {
+        let texels = mix_strip(&self.bound_lut, self.weights);
+        self.active = active_band(&texels);
+        write_strip(queue, &self.strip, &texels);
+    }
+
+    /// Where in the cloud band the weather has any layer: `active_band`.
+    pub(super) fn active_band(&self) -> [f32; 2] {
+        self.active
+    }
+
+    /// Mix the LUT's columns by `weights` (one per column, normalized; a
+    /// column the LUT lacks is dropped) into the strip the sky reads. The
+    /// strip keeps its size, so the bind group stays valid.
+    pub(super) fn set_weather_mix(&mut self, queue: &wgpu::Queue, weights: [f32; MAX_LUT_COLUMNS]) -> Result<(), String> {
+        self.weights = weather_mix_weights(weights)
+            .ok_or_else(|| format!("weather weights {weights:?} have none above 0"))?;
+        self.remix(queue);
         Ok(())
     }
 
     fn view(&self, slot: usize) -> &wgpu::TextureView {
+        if slot == HEIGHT_LUT {
+            return &self.strip.view;
+        }
         match self.maps.get(&self.bound[slot]) {
             Some(map) => &map.view,
             // Unbound, or unloaded since it was bound.
@@ -369,6 +576,78 @@ mod tests {
         assert_eq!(cloud_shape_uniform([0.6, 0.3, 1.0, 0.5]), [0.6, 0.6, 1.0, 1.0]);
         let shape = cloud_shape_uniform([f32::NAN, f32::INFINITY, 0.2, 0.3]);
         assert_eq!(shape, [DEFAULT_CLOUD_SHAPE[0], DEFAULT_CLOUD_SHAPE[1], 0.2, 0.3]);
+    }
+
+    fn two_column_lut() -> LutTexels {
+        // Two rows, all channels alike. Row 0: column 0 has its layers (0),
+        // column 1 none (1). Row 1: column 0 none, column 1 has them (0.2).
+        let texel = |v: f32| [v; 4];
+        LutTexels {
+            width: 2,
+            height: 2,
+            texels: [texel(0.0), texel(1.0), texel(1.0), texel(0.2)].concat(),
+        }
+    }
+
+    fn assert_close(got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "got {got:?}, want {want:?}");
+        }
+    }
+
+    #[test]
+    fn one_weather_alone_is_its_column() {
+        let lut = two_column_lut();
+        assert_eq!(mix_strip(&lut, [1.0, 0.0, 0.0, 0.0]), [[0.0; 4], [1.0; 4]].concat());
+        assert_eq!(mix_strip(&lut, [0.0, 1.0, 0.0, 0.0]), [[1.0; 4], [0.2; 4]].concat());
+    }
+
+    #[test]
+    fn halfway_both_weathers_keep_their_layers() {
+        let lut = two_column_lut();
+        // Layers: each column's own, whole. Softness and A: the average.
+        assert_close(&mix_strip(&lut, [0.5, 0.5, 0.0, 0.0]), &[0.0, 0.0, 0.5, 0.5, 0.2, 0.2, 0.6, 0.6]);
+        // A quarter in, the new weather's layers are half grown and the
+        // old one's still whole.
+        assert_close(&mix_strip(&lut, [0.75, 0.25, 0.0, 0.0]), &[0.0, 0.0, 0.25, 0.25, 0.7, 0.7, 0.8, 0.8]);
+        // Weights are normalized.
+        assert_eq!(mix_strip(&lut, [3.0, 3.0, 0.0, 0.0]), mix_strip(&lut, [0.5, 0.5, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_weight_on_a_missing_column_is_dropped() {
+        let lut = two_column_lut();
+        // Column 2 does not exist: what is left is column 1 alone.
+        assert_eq!(mix_strip(&lut, [0.0, 0.5, 0.5, 0.0]), mix_strip(&lut, [0.0, 1.0, 0.0, 0.0]));
+        // Nothing left: the first column.
+        assert_eq!(mix_strip(&lut, [0.0, 0.0, 0.0, 1.0]), mix_strip(&lut, DEFAULT_WEATHER_MIX));
+    }
+
+    #[test]
+    fn the_active_band_reaches_one_row_past_the_layers() {
+        // 5 rows (h = 0, 0.25 .. 1); a layer in rows 2 and 3 only (R or G).
+        let row = |r: f32, g: f32| [r, g, 0.5, 1.0];
+        let strip = [row(1.0, 1.0), row(1.0, 1.0), row(0.3, 1.0), row(1.0, 0.9), row(1.0, 1.0)].concat();
+        assert_eq!(active_band(&strip), [0.25, 1.0]);
+        // At the ends: clamped.
+        let strip = [row(0.0, 1.0), row(1.0, 1.0), row(1.0, 1.0), row(1.0, 1.0), row(1.0, 1.0)].concat();
+        assert_eq!(active_band(&strip), [0.0, 0.25]);
+        // Nothing: empty.
+        let none = [row(1.0, 1.0); 5].concat();
+        let [lo, hi] = active_band(&none);
+        assert!(hi < lo);
+        // One row: all or nothing.
+        assert_eq!(active_band(&row(0.5, 1.0)), [0.0, 1.0]);
+        let [lo, hi] = active_band(&row(1.0, 1.0));
+        assert!(hi < lo);
+    }
+
+    #[test]
+    fn weather_weights_must_have_one_above_zero() {
+        assert_eq!(weather_mix_weights([0.0; 4]), None);
+        assert_eq!(weather_mix_weights([-1.0, f32::NAN, 0.0, 0.0]), None);
+        assert_eq!(weather_mix_weights([2.0, -1.0, f32::INFINITY, 2.0]), Some([0.5, 0.0, 0.0, 0.5]));
     }
 
     #[test]

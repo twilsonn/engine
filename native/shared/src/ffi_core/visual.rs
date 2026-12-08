@@ -861,6 +861,23 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_cloud_weather_mix  [source: art-direction]
+        // The weather the volumetric clouds take their height profile from:
+        // one weight per height-LUT column (normalized), so a weather change
+        // can blend. 0 back, logged, when no weight is above 0.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_weather_mix(w0: f64, w1: f64, w2: f64, w3: f64) -> f64 {
+            $crate::ffi::guard("bloom_set_cloud_weather_mix", move || {
+                match engine().renderer.set_cloud_weather_mix([w0 as f32, w1 as f32, w2 as f32, w3 as f32]) {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: set_cloud_weather_mix: {}", error);
+                        0.0
+                    }
+                }
+            })
+        }
+
         // bloom_set_cloud_map_scale  [source: art-direction]
         // Metres of ground one coverage-map tile spans (RDR2: 32 km).
         #[no_mangle]

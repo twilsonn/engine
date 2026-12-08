@@ -367,6 +367,14 @@ pub fn bloom_set_cloud_maps(coverage: f64, height_lut: f64, displacement: f64) -
 }
 
 #[wasm_bindgen]
+pub fn bloom_set_cloud_weather_mix(w0: f64, w1: f64, w2: f64, w3: f64) -> f64 {
+    match engine().renderer.set_cloud_weather_mix([w0 as f32, w1 as f32, w2 as f32, w3 as f32]) {
+        Ok(()) => 1.0,
+        Err(_) => 0.0,
+    }
+}
+
+#[wasm_bindgen]
 pub fn bloom_set_cloud_map_scale(tile_metres: f64) -> f64 {
     engine().renderer.set_cloud_map_scale(tile_metres as f32);
     1.0

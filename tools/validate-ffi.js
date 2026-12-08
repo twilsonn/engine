@@ -112,6 +112,7 @@ const RENDERER_STATUS_FUNCTIONS = new Set([
   'bloom_set_volumetric_clouds',
   'bloom_set_volumetric_cloud_quality',
   'bloom_set_cloud_maps',
+  'bloom_set_cloud_weather_mix',
   'bloom_set_cloud_map_scale',
   'bloom_set_volumetric_cloud_debug',
   'bloom_set_cloud_shape',
