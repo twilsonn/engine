@@ -9,12 +9,19 @@
 //!    frame, with a jitter that also changes every frame. Marching the whole
 //!    half-resolution target took 2.3 ms of GPU at 1080p.
 //! 2. `cloud_resolve` updates the history (ping-pong, half resolution): each
-//!    pixel fetches where its cloud was last frame and clips that to this
-//!    frame's samples around it; the freshly marched pixel blends its new
-//!    sample in, the other three keep the history. The grain averages out
-//!    over a few updates of each pixel.
+//!    pixel fetches (bicubic) where its cloud was last frame and compares it
+//!    with a box around this frame's samples nearby, in a tonemapped YCoCg
+//!    space. The freshly marched pixel blends its new sample in; the other
+//!    three keep their history unless it lies well outside the box. The
+//!    grain averages out over a few updates of each pixel.
 //!
-//! The sky pass then samples the resolved texture (bilinear) instead of
+//!    Two earlier choices made the clouds flicker and smear. Clamping the
+//!    three stale pixels into the box every frame snapped cloud edges to
+//!    whatever this frame's jittered samples happened to hit; and a bilinear
+//!    history fetch, repeated every frame for ~20 frames, blurred the clouds
+//!    whenever the camera moved.
+//!
+//! The sky pass then samples the resolved texture (bicubic) instead of
 //! marching. Both passes are entry points of the procedural sky shader, so
 //! they share its uniforms, LUTs and noise (group 0); this module owns group
 //! 1, the temporal targets.
@@ -29,10 +36,12 @@ use super::Renderer;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Distance to the cloud (m), for reprojection: f32, as it reaches 30 km.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// Weight of a fresh sample in the history. Each pixel gets one every four
-/// frames, so this averages about five of them (twenty frames), enough to
-/// smooth the march's jitter; the clipping keeps it from ghosting.
-const BLEND: f32 = 0.2;
+/// Weight of a fresh sample in a history that agrees with its neighbourhood.
+/// Each pixel gets one every four frames, so this averages about six of them
+/// (some twenty-five frames), enough to smooth the march's jitter. The
+/// resolve raises it toward 1 where the history disagrees, which keeps that
+/// from ghosting.
+const BLEND: f32 = 0.15;
 
 /// `CloudTemporal` in the procedural sky shader.
 #[repr(C)]
@@ -417,6 +426,91 @@ mod tests {
         assert_eq!(half_size(1281, 721), (642, 362));
         assert_eq!(half_size(1, 1), (2, 2));
         assert_eq!(half_size(0, 0), (2, 2));
+    }
+
+    /// The body of WGSL function `name` in the procedural sky shader.
+    fn shader_fn(name: &str) -> &'static str {
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        let start = src
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("procedural sky declares {name}"));
+        let end = src[start..].find("\n}\n").map_or(src.len(), |e| start + e);
+        &src[start..end]
+    }
+
+    #[test]
+    fn history_is_read_bicubic_by_the_resolve_and_the_sky() {
+        assert!(shader_fn("cloud_resolve_fs").contains("vc_sample_catmull_rom(vc_hist"));
+        assert!(shader_fn("sky_fs").contains("vc_sample_catmull_rom(vc_hist"));
+        assert!(!shader_fn("cloud_resolve_fs").contains("textureSampleLevel(vc_hist"));
+    }
+
+    #[test]
+    fn stale_pixels_are_not_snapped_into_the_box() {
+        // The edge flicker: the three pixels without a fresh sample returned
+        // the clamped history outright.
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(!resolve.contains("return clipped;"));
+        assert!(resolve.contains("vc_box_distance("));
+    }
+
+    // CPU copies of the shader's vc_to_clip, vc_from_clip and clip, to check
+    // the formulas themselves.
+    fn luma(c: [f32; 3]) -> f32 {
+        0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    }
+
+    fn to_clip(c: [f32; 4]) -> [f32; 4] {
+        let l = luma([c[0], c[1], c[2]]);
+        let t = [c[0] / (1.0 + l), c[1] / (1.0 + l), c[2] / (1.0 + l)];
+        [
+            0.25 * t[0] + 0.5 * t[1] + 0.25 * t[2],
+            0.5 * t[0] - 0.5 * t[2],
+            -0.25 * t[0] + 0.5 * t[1] - 0.25 * t[2],
+            c[3],
+        ]
+    }
+
+    fn from_clip(v: [f32; 4]) -> [f32; 4] {
+        let t = [v[0] + v[1] - v[2], v[0] + v[2], v[0] - v[1] - v[2]].map(|x| x.max(0.0));
+        let k = 1.0 / (1.0 - luma(t)).max(1e-3);
+        [t[0] * k, t[1] * k, t[2] * k, v[3]]
+    }
+
+    fn clip(h: [f32; 4], centre: [f32; 4], extent: [f32; 4]) -> ([f32; 4], f32) {
+        let m = (0..4)
+            .map(|i| (h[i] - centre[i]).abs() / extent[i].max(1e-4))
+            .fold(0.0, f32::max);
+        let s = m.max(1.0);
+        (std::array::from_fn(|i| centre[i] + (h[i] - centre[i]) / s), m)
+    }
+
+    #[test]
+    fn clip_space_round_trips_hdr_cloud_light() {
+        // A shaded belly, a lit top and a sun-facing rim ~10x brighter.
+        for c in [[0.3, 0.35, 0.45, 0.6], [2.4, 2.2, 1.9, 0.1], [24.0, 18.0, 11.0, 0.4]] {
+            let back = from_clip(to_clip(c));
+            for i in 0..4 {
+                assert!((back[i] - c[i]).abs() <= 1e-3 * c[i].max(1.0), "{c:?} -> {back:?}");
+            }
+        }
+        // Tonemapped, the rim is no longer ten times the body.
+        let (body, rim) = (to_clip([2.4, 2.2, 1.9, 0.1]), to_clip([24.0, 18.0, 11.0, 0.4]));
+        assert!(rim[0] / body[0] < 1.6);
+    }
+
+    #[test]
+    fn clip_keeps_a_history_inside_and_pulls_one_outside_to_the_box() {
+        let centre = [0.4, 0.0, 0.0, 0.5];
+        let extent = [0.1, 0.05, 0.05, 0.2];
+        let inside = [0.45, 0.01, -0.02, 0.6];
+        let (kept, m) = clip(inside, centre, extent);
+        assert!(m <= 1.0);
+        assert_eq!(kept, inside);
+        let outside = [0.4, 0.0, 0.0, 1.1]; // three half-widths out in alpha
+        let (pulled, m) = clip(outside, centre, extent);
+        assert!((m - 3.0).abs() < 1e-5);
+        assert!((pulled[3] - 0.7).abs() < 1e-5, "lands on the box: {pulled:?}");
     }
 
     #[test]
