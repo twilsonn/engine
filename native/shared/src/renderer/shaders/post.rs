@@ -1430,10 +1430,12 @@ fn fs_main() -> @location(0) vec4<f32> {
     var bins: array<u32, 64>;
     for (var i = 0u; i < 64u; i = i + 1u) { bins[i] = 0u; }
 
-    // Histogram log-luma range: 2^-8 (≈0.004) to 2^6 (64). Covers
-    // the common HDR exposure range for natural scenes; values
-    // outside get clamped into the edge bins so they still count.
-    let log_min = -8.0;
+    // Histogram log-luma range: 2^-14 (≈0.00006, the 1e-4 luma floor
+    // below) to 2^6 (64). Values outside get clamped into the edge bins
+    // so they still count. The floor used to be 2^-8 (≈0.004): a night
+    // scene's median sat below it, so the meter could not see how dark
+    // the night was and the exposure stopped short of brightening it.
+    let log_min = -14.0;
     let log_max =  6.0;
     let log_range = log_max - log_min;
 
@@ -1486,7 +1488,9 @@ fn fs_main() -> @location(0) vec4<f32> {
     let min_e = u.params.z;
     let max_e = u.params.w;
 
-    let raw_target = clamp(key / max(median_luma, 0.01), min_e, max_e);
+    // Only the meter's own floor bounds the median: the exposure clamp
+    // (min_e..max_e) is what keeps a pitch-black frame from exploding.
+    let raw_target = clamp(key / max(median_luma, 1e-4), min_e, max_e);
     let prev = textureSample(prev_exposure_tex, prev_exposure_samp, vec2<f32>(0.5, 0.5));
     // Anchored deadband (flicker fix): once converged, the exposure must
     // not chase sub-2% measurement noise (TAA jitter, foliage sway).
