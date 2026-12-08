@@ -89,8 +89,24 @@ fn cloud_drift(wind_xy: vec2<f32>, t: f32, speed: f32) -> vec2<f32> {
 // weather was set and keeps the fair-weather deck this file always drew.
 fn cloud_density_weather(deck_xz: vec2<f32>, wind_xy: vec2<f32>, t: f32, cp: vec4<f32>,
                          cover: f32) -> f32 {
-    let p = (deck_xz - cloud_drift(wind_xy, t, cp.w)) * cp.z;
+    let p = cloud_warp((deck_xz - cloud_drift(wind_xy, t, cp.w)) * cp.z);
     return cloud_coverage_of(cloud_fbm(p), cover);
+}
+
+// Domain warp of the deck's noise coordinates (one unit is about a cloud).
+// The fBm alone makes round blobs of much the same size; a broad warp (cells
+// two clouds across, shifting by up to 0.4 of a cloud) bends and stretches
+// them into irregular shapes (more stretched them into long sausages), and a
+// finer one roughens their outlines. Every
+// reader of the field goes through it, so the ground's shadows, the flat deck
+// and the volume stay matched.
+fn cloud_warp(p: vec2<f32>) -> vec2<f32> {
+    let broad = vec2<f32>(cloud_noise(p * 0.45 + vec2<f32>(17.3, 5.1)),
+                          cloud_noise(p * 0.45 + vec2<f32>(-9.7, 31.9))) - 0.5;
+    let q = p + broad * 0.8;
+    let fine = vec2<f32>(cloud_noise(q * 1.7 + vec2<f32>(3.7, -12.2)),
+                         cloud_noise(q * 1.7 + vec2<f32>(-21.4, 8.6))) - 0.5;
+    return q + fine * 0.5;
 }
 
 // For the volumetric layer: the field before its edge is smoothstepped
@@ -103,7 +119,7 @@ fn cloud_density_weather(deck_xz: vec2<f32>, wind_xy: vec2<f32>, t: f32, cp: vec
 // weight) is added back, so the clouds stay where the ground's shadows are.
 fn cloud_density_weather_raw(deck_xz: vec2<f32>, wind_xy: vec2<f32>, t: f32, cp: vec4<f32>,
                              cover: f32) -> f32 {
-    var q = (deck_xz - cloud_drift(wind_xy, t, cp.w)) * cp.z;
+    var q = cloud_warp((deck_xz - cloud_drift(wind_xy, t, cp.w)) * cp.z);
     var s = 0.0;
     var amp = 0.5;
     for (var i = 0; i < 3; i = i + 1) {

@@ -591,8 +591,9 @@ pub(super) struct SkyUniforms {
     /// space so that its shadow lands under it, and that makes the camera's
     /// position load-bearing. Packing it here keeps the bind group unchanged.
     pub(super) forward: [f32; 4],
-    /// x = intensity multiplier, y = elapsed seconds (the cloud deck's clock);
-    /// zw padding.
+    /// x = intensity multiplier, y = elapsed seconds (the cloud deck's clock),
+    /// z = weather cloud cover, w = the volumetric clouds' frame index (their
+    /// march jitter changes every frame).
     pub(super) intensity: [f32; 4],
     /// Cloud deck: x = shadow strength, y = deck height (m), z = feature scale
     /// (noise units per metre), w = drift speed (m/s). Same vec4 the world

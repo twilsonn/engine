@@ -109,6 +109,7 @@ impl Renderer {
         if self.procedural_sky_enabled {
             self.maybe_update_sky_view_lut();
             self.dispatch_aerial_perspective_lut();
+            self.prepare_volumetric_clouds(encoder, profiler);
         }
         self.prepare_gpu_driven_camera(encoder, scene);
         let render_extent = self.render_extent();

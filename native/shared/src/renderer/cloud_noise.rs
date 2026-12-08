@@ -8,6 +8,9 @@
 //!   Worley fBm at three frequencies, used to erode R into puffs.
 //! - detail, 32³ RGBA8: R/G/B = Worley fBm at three higher frequencies, for
 //!   the wisps along a cloud's edge. A is unused.
+//! - warp, 64³ RGBA8: four independent Perlin fBm channels. RGB shift where
+//!   the shape and detail are read (a domain warp), so clouds stop looking
+//!   like the same smooth blob repeated; A varies each cloud's height.
 //!
 //! Both tile in every axis, so the shader samples them with a repeat sampler.
 //! Baked on the CPU, split over threads, because the result is testable here
@@ -15,6 +18,7 @@
 
 pub(super) const SHAPE_SIZE: u32 = 128;
 pub(super) const DETAIL_SIZE: u32 = 32;
+pub(super) const WARP_SIZE: u32 = 64;
 
 /// A 32-bit integer hash (PCG output permutation) of three lattice
 /// coordinates: the noise is a pure function of position.
@@ -145,6 +149,12 @@ pub(super) fn detail_texel(t: [f32; 3]) -> [f32; 4] {
     [worley_fbm(t, 2, 51), worley_fbm(t, 4, 61), worley_fbm(t, 8, 71), 1.0]
 }
 
+/// The warp texture's channels at `t`: four unrelated Perlin fBm fields,
+/// two cells per tile at their broadest (four texels per cell at the finest).
+pub(super) fn warp_texel(t: [f32; 3]) -> [f32; 4] {
+    [perlin_fbm(t, 2, 101), perlin_fbm(t, 2, 211), perlin_fbm(t, 2, 307), perlin_fbm(t, 2, 401)]
+}
+
 /// Bake `size`³ RGBA8 texels of `texel` (texel centres), z-slices split
 /// over the available threads.
 pub(super) fn bake(size: u32, texel: fn([f32; 3]) -> [f32; 4]) -> Vec<u8> {
@@ -183,8 +193,10 @@ pub(super) fn bake(size: u32, texel: fn([f32; 3]) -> [f32; 4]) -> Vec<u8> {
 pub(super) struct CloudNoise {
     _shape: wgpu::Texture,
     _detail: wgpu::Texture,
+    _warp: wgpu::Texture,
     pub(super) shape_view: wgpu::TextureView,
     pub(super) detail_view: wgpu::TextureView,
+    pub(super) warp_view: wgpu::TextureView,
     pub(super) sampler: wgpu::Sampler,
 }
 
@@ -222,7 +234,9 @@ impl CloudNoise {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let shape = upload(device, queue, "cloud_shape_noise", SHAPE_SIZE, &bake(SHAPE_SIZE, shape_texel));
         let detail = upload(device, queue, "cloud_detail_noise", DETAIL_SIZE, &bake(DETAIL_SIZE, detail_texel));
+        let warp = upload(device, queue, "cloud_warp_noise", WARP_SIZE, &bake(WARP_SIZE, warp_texel));
         let shape_view = shape.create_view(&wgpu::TextureViewDescriptor::default());
+        let warp_view = warp.create_view(&wgpu::TextureViewDescriptor::default());
         let detail_view = detail.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cloud_noise_sampler"),
@@ -234,7 +248,7 @@ impl CloudNoise {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        Self { _shape: shape, _detail: detail, shape_view, detail_view, sampler }
+        Self { _shape: shape, _detail: detail, _warp: warp, shape_view, detail_view, warp_view, sampler }
     }
 }
 
@@ -254,9 +268,12 @@ mod tests {
                 let b = shape_texel(shifted);
                 let c = detail_texel(t);
                 let d = detail_texel(shifted);
+                let e = warp_texel(t);
+                let f = warp_texel(shifted);
                 for ch in 0..4 {
                     assert!((a[ch] - b[ch]).abs() < 1e-4, "shape ch {ch} axis {axis}: {a:?} vs {b:?}");
                     assert!((c[ch] - d[ch]).abs() < 1e-4, "detail ch {ch} axis {axis}: {c:?} vs {d:?}");
+                    assert!((e[ch] - f[ch]).abs() < 1e-4, "warp ch {ch} axis {axis}: {e:?} vs {f:?}");
                 }
             }
         }
@@ -271,6 +288,51 @@ mod tests {
         let (lo, hi) = (*r.iter().min().unwrap(), *r.iter().max().unwrap());
         // Not flat: the erosion needs real contrast.
         assert!(hi as i32 - lo as i32 > 120, "detail R spans only {lo}..{hi}");
+    }
+
+    #[test]
+    fn warp_channels_are_centred_varied_and_independent() {
+        // The warp shifts by (channel - 0.5): centred, or every cloud slides
+        // one way; varied, or nothing is warped; unrelated, or the warp only
+        // moves along a diagonal.
+        let n = 16;
+        let mut sum = [0.0f32; 4];
+        let mut lo = [f32::MAX; 4];
+        let mut hi = [f32::MIN; 4];
+        let mut samples = Vec::new();
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let t = [(x as f32 + 0.3) / n as f32, (y as f32 + 0.6) / n as f32, (z as f32 + 0.1) / n as f32];
+                    let v = warp_texel(t);
+                    for c in 0..4 {
+                        sum[c] += v[c];
+                        lo[c] = lo[c].min(v[c]);
+                        hi[c] = hi[c].max(v[c]);
+                    }
+                    samples.push(v);
+                }
+            }
+        }
+        let count = samples.len() as f32;
+        let mean: Vec<f32> = sum.iter().map(|s| s / count).collect();
+        for c in 0..4 {
+            assert!((mean[c] - 0.5).abs() < 0.08, "warp ch {c} mean {}", mean[c]);
+            assert!(hi[c] - lo[c] > 0.5, "warp ch {c} spans only {}..{}", lo[c], hi[c]);
+        }
+        let corr = |a: usize, b: usize| {
+            let (mut sab, mut saa, mut sbb) = (0.0f32, 0.0f32, 0.0f32);
+            for v in &samples {
+                let (da, db) = (v[a] - mean[a], v[b] - mean[b]);
+                sab += da * db;
+                saa += da * da;
+                sbb += db * db;
+            }
+            sab / (saa * sbb).sqrt()
+        };
+        for (a, b) in [(0, 1), (0, 2), (1, 2), (0, 3)] {
+            assert!(corr(a, b).abs() < 0.3, "warp ch {a} and {b} correlate: {}", corr(a, b));
+        }
     }
 
     #[test]

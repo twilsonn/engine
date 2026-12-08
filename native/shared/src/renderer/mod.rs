@@ -62,6 +62,7 @@ pub fn build_cooked_color_mip_chain(
 mod capability_api;
 mod card_capture_pass;
 mod cloud_noise;
+mod volumetric_clouds;
 use card_capture_pass::CardCaptureDraw;
 mod color_grade;
 mod draw2d;
@@ -1638,6 +1639,9 @@ pub struct Renderer {
     _procedural_sky_bgl: wgpu::BindGroupLayout,
     procedural_sun_uniform_buffer: wgpu::Buffer,
     procedural_sky_bind_group: wgpu::BindGroup,
+    /// Half-resolution march and temporal resolve of the volumetric clouds,
+    /// and the sky's group 1 (their result).
+    volumetric: volumetric_clouds::VolumetricClouds,
 
     // EN-005 Phase 3 — IBL re-bake from procedural sky. The equirect
     // texture is the source for both the GGX-prefiltered specular mip
@@ -3157,8 +3161,8 @@ impl Renderer {
                         },
                         count: None,
                     },
-                    // Volumetric clouds: shape and detail noise, and their
-                    // repeat sampler (`cloud_noise.rs`).
+                    // Volumetric clouds: shape, detail (5, 6) and warp (8)
+                    // noise, and their repeat sampler (`cloud_noise.rs`).
                     wgpu::BindGroupLayoutEntry {
                         binding: 5,
                         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -3185,12 +3189,27 @@ impl Renderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
+        let volumetric = volumetric_clouds::VolumetricClouds::new(
+            &device,
+            &procedural_sky_shader,
+            &procedural_sky_bgl,
+        );
         let procedural_sky_pl_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("procedural_sky_pl"),
-                bind_group_layouts: &[Some(&procedural_sky_bgl)],
+                bind_group_layouts: &[Some(&procedural_sky_bgl), Some(&volumetric.bgl)],
                 immediate_size: 0,
             });
         let procedural_sky_pipeline = LazyRenderPipeline::new(
@@ -3310,6 +3329,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::Sampler(&cloud_noise.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&cloud_noise.warp_view),
                 },
             ],
         });
@@ -8753,6 +8776,7 @@ impl Renderer {
             _procedural_sky_bgl: procedural_sky_bgl,
             procedural_sun_uniform_buffer,
             procedural_sky_bind_group,
+            volumetric,
             procedural_ibl_pipeline,
             _procedural_ibl_bgl: procedural_ibl_bgl,
             procedural_ibl_uniform_buffer,
@@ -11919,7 +11943,21 @@ impl Renderer {
     /// `maybe_update_sky_view_lut` *before* opening the render pass —
     /// compute dispatches can't be nested inside a render pass.
     fn render_procedural_sky_pass(&self, pass: &mut wgpu::RenderPass<'_>, intensity: f32) {
-        // Update sky uniforms (same camera basis as panorama path).
+        // Group 1 (the resolved volumetric clouds) exists once
+        // `prepare_volumetric_clouds` has run this frame's encoder.
+        let Some(clouds) = self.volumetric.sky_bind_group() else {
+            return;
+        };
+        self.write_procedural_sky_uniforms(intensity);
+        pass.set_pipeline(&self.procedural_sky_pipeline);
+        pass.set_bind_group(0, &self.procedural_sky_bind_group, &[]);
+        pass.set_bind_group(1, clouds, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// The procedural sky's camera basis, as `SkyUniforms` packs it: right
+    /// and up pre-scaled by the field of view, the camera position in `.w`.
+    fn procedural_sky_basis(&self) -> [[f32; 4]; 3] {
         let v = self.current_view_matrix;
         let right_world = [v[0][0], v[1][0], v[2][0]];
         let up_world = [v[0][1], v[1][1], v[2][1]];
@@ -11937,26 +11975,37 @@ impl Renderer {
         // in WORLD space (so its shadow lands under it), which means the sky pass
         // needs to know where the camera IS and not merely where it is looking.
         let cam = self.current_camera_pos;
-        let uniforms = SkyUniforms {
-            right: [
+        [
+            [
                 right_world[0] * tan_half * aspect,
                 right_world[1] * tan_half * aspect,
                 right_world[2] * tan_half * aspect,
                 cam[0],
             ],
-            up: [
+            [
                 up_world[0] * tan_half,
                 up_world[1] * tan_half,
                 up_world[2] * tan_half,
                 cam[1],
             ],
-            forward: [forward_world[0], forward_world[1], forward_world[2], cam[2]],
+            [forward_world[0], forward_world[1], forward_world[2], cam[2]],
+        ]
+    }
+
+    /// Upload the procedural sky's uniforms and sun for this frame. Read by
+    /// the sky pass and, before it, by the volumetric cloud passes.
+    fn write_procedural_sky_uniforms(&self, intensity: f32) {
+        let [right, up, forward] = self.procedural_sky_basis();
+        let uniforms = SkyUniforms {
+            right,
+            up,
+            forward,
             // .y carries current time (seconds) so the cloud deck can drift.
             intensity: [
                 intensity,
                 self.lighting_uniforms.wind[3],
                 self.weather_params[0],
-                0.0,
+                self.volumetric.frame_index(),
             ],
             cloud: self.cloud_params,
             wind: self.lighting_uniforms.wind,
@@ -11981,10 +12030,6 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&sun),
         );
-
-        pass.set_pipeline(&self.procedural_sky_pipeline);
-        pass.set_bind_group(0, &self.procedural_sky_bind_group, &[]);
-        pass.draw(0..3, 0..1);
     }
 
     /// Get the current view-projection matrix (set by begin_mode_3d).
