@@ -120,6 +120,8 @@ declare function bloom_unload_cloud_map(handle: number): number;
 declare function bloom_set_cloud_maps(coverage: number, heightLut: number, displacement: number): number;
 declare function bloom_set_cloud_map_scale(tileMetres: number): number;
 declare function bloom_set_volumetric_cloud_debug(mode: number): number;
+declare function bloom_set_cloud_shape(layer1Start: number, layer1Full: number, layer2Start: number, layer2Full: number): number;
+declare function bloom_set_cloud_displacement(reachMetres: number, tileMetres: number): number;
 declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
 declare function bloom_set_auto_exposure_range(min: number, max: number): number;
 declare function bloom_set_ssao_enabled(on: number): number;
@@ -1160,6 +1162,24 @@ export function setCloudMapScale(tileMetres: number): boolean {
  */
 export function setVolumetricCloudDebug(mode: number): boolean {
   return bloom_set_volumetric_cloud_debug(mode) !== 0;
+}
+
+/**
+ * Red Dead Redemption 2's g_CloudShape: the coverage-map value at which each
+ * cloud layer starts and where it is full. The height LUT raises both with
+ * altitude. A layer whose thresholds are both 1 is off. Default 0.5 / 0.8
+ * for layer 1, layer 2 off.
+ */
+export function setCloudShape(layer1Start: number, layer1Full: number, layer2Start: number, layer2Full: number): boolean {
+  return bloom_set_cloud_shape(layer1Start, layer1Full, layer2Start, layer2Full) !== 0;
+}
+
+/**
+ * How far, in metres, the displacement map moves the clouds' 3D noise
+ * lookup, and the metres one tile of the map spans. Default 400 and 5000.
+ */
+export function setCloudDisplacement(reachMetres: number, tileMetres: number): boolean {
+  return bloom_set_cloud_displacement(reachMetres, tileMetres) !== 0;
 }
 
 /**

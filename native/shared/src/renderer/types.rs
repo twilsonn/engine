@@ -607,8 +607,16 @@ pub(super) struct SkyUniforms {
     /// flat deck.
     pub(super) volume: [f32; 4],
     /// x = volumetric cloud quality: 1 high, 0 low
-    /// (`volumetric_clouds::quality_uniform`). yzw unused.
+    /// (`volumetric_clouds::quality_uniform`), y = cloud map debug view,
+    /// z = coverage-map tiles per metre, w unused.
     pub(super) quality: [f32; 4],
+    /// RDR2's g_CloudShape: the coverage thresholds where cloud layer 1
+    /// starts (x) and is full (y), and layer 2's (z, w). The height LUT
+    /// adds its per-altitude offset to both of a layer's thresholds.
+    pub(super) shape: [f32; 4],
+    /// x = how far (m) the displacement map moves the 3D noise lookup,
+    /// y = displacement-map tiles per metre, zw unused.
+    pub(super) displace: [f32; 4],
 }
 
 // EN-005 Phase 2 — uniforms for the procedural sky path.

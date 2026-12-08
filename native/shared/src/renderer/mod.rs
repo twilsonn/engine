@@ -1537,6 +1537,11 @@ pub struct Renderer {
     /// 1 coverage, 2 height LUT, 3 displacement; how many coverage-map tiles
     /// span a metre.
     cloud_map_view: [f32; 2],
+    /// RDR2's g_CloudShape, as `SkyUniforms::shape`.
+    cloud_shape: [f32; 4],
+    /// [reach (m), tiles per metre] of the displacement map, as
+    /// `SkyUniforms::displace.xy`.
+    cloud_displacement: [f32; 2],
     /// EN-043 — last frame's transform hash per static shadow caster, keyed by its
     /// stable identity. A caster whose transform CHANGED since last frame is
     /// promoted to the dynamic set instead of being left in the static set with a
@@ -8713,6 +8718,8 @@ impl Renderer {
             cloud_noise,
             cloud_maps,
             cloud_map_view: [0.0, 1.0 / 32000.0],
+            cloud_shape: cloud_maps::DEFAULT_CLOUD_SHAPE,
+            cloud_displacement: [400.0, 1.0 / 5000.0],
             shadow_caster_tf: std::collections::HashSet::new(),
             foliage_wind: std::collections::HashMap::new(),
             foliage_shadow_motion: false,
@@ -9506,6 +9513,23 @@ impl Renderer {
     /// screen (base at the bottom), 3 displacement on the deck plane.
     pub fn set_volumetric_cloud_debug(&mut self, mode: f32) {
         self.cloud_map_view[0] = if mode.is_finite() { mode.round().clamp(0.0, 3.0) } else { 0.0 };
+    }
+
+    /// RDR2's g_CloudShape: the coverage at which each cloud layer starts
+    /// and where it is full. The height LUT raises both with altitude, so
+    /// these are the thresholds where the LUT lets the whole layer through.
+    /// A layer whose thresholds are both 1 or more is off. Non-finite
+    /// values keep the default; `full` below `start` is raised to it.
+    pub fn set_cloud_shape(&mut self, layer1_start: f32, layer1_full: f32, layer2_start: f32, layer2_full: f32) {
+        self.cloud_shape = cloud_maps::cloud_shape_uniform([layer1_start, layer1_full, layer2_start, layer2_full]);
+    }
+
+    /// How far (metres) the displacement map moves the clouds' 3D noise
+    /// lookup, and the metres one tile of it spans.
+    pub fn set_cloud_displacement(&mut self, reach_metres: f32, tile_metres: f32) {
+        let reach = if reach_metres.is_finite() { reach_metres.max(0.0) } else { 400.0 };
+        let tile = if tile_metres.is_finite() { tile_metres.max(1.0) } else { 5000.0 };
+        self.cloud_displacement = [reach, 1.0 / tile];
     }
 
     pub fn set_cloud_shadows(
@@ -11522,6 +11546,8 @@ impl Renderer {
             wind: self.lighting_uniforms.wind,
             volume: [0.0; 4],
             quality: [0.0; 4],
+            shape: [0.0; 4],
+            displace: [0.0; 4],
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -12062,6 +12088,8 @@ impl Renderer {
                 self.cloud_map_view[1],
                 0.0,
             ],
+            shape: self.cloud_shape,
+            displace: [self.cloud_displacement[0], self.cloud_displacement[1], 0.0, 0.0],
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

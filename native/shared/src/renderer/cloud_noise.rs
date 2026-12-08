@@ -432,10 +432,24 @@ mod tests {
         // vc_density picks each texture's mip level from these constants:
         // a size that drifts from them would pick the wrong level.
         let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
-        for (name, size) in [("VC_SHAPE_TEXELS", SHAPE_SIZE), ("VC_DETAIL_TEXELS", DETAIL_SIZE), ("VC_WARP_TEXELS", WARP_SIZE)] {
+        // The warp noise is still baked and bound but no longer read: the
+        // cloud maps' displacement took over its job.
+        for (name, size) in [("VC_SHAPE_TEXELS", SHAPE_SIZE), ("VC_DETAIL_TEXELS", DETAIL_SIZE)] {
             let decl = format!("const {name}: f32 = {size}.0;");
             assert!(src.contains(&decl), "procedural sky must declare `{decl}`");
         }
+    }
+
+    #[test]
+    fn shape_noise_sits_where_the_cloud_erosion_expects() {
+        // vc_density erodes the coverage by the LUT's softness times this
+        // channel (R, Perlin-Worley). How much of a cumulus base survives
+        // depends on its spread: tuned against a mean near 0.67, as in the
+        // game's baked cloud_shape.
+        let data = bake(SHAPE_SIZE, shape_texel);
+        let n = (data.len() / 4) as f64;
+        let mean = data.chunks(4).map(|t| t[0] as f64 / 255.0).sum::<f64>() / n;
+        assert!((0.6..0.75).contains(&mean), "shape R mean {mean}");
     }
 
     #[test]

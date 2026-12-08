@@ -379,6 +379,18 @@ pub fn bloom_set_volumetric_cloud_debug(mode: f64) -> f64 {
 }
 
 #[wasm_bindgen]
+pub fn bloom_set_cloud_shape(layer1_start: f64, layer1_full: f64, layer2_start: f64, layer2_full: f64) -> f64 {
+    engine().renderer.set_cloud_shape(layer1_start as f32, layer1_full as f32, layer2_start as f32, layer2_full as f32);
+    1.0
+}
+
+#[wasm_bindgen]
+pub fn bloom_set_cloud_displacement(reach_metres: f64, tile_metres: f64) -> f64 {
+    engine().renderer.set_cloud_displacement(reach_metres as f32, tile_metres as f32);
+    1.0
+}
+
+#[wasm_bindgen]
 pub fn bloom_set_auto_exposure_rates(brighter: f64, darker: f64) -> f64 {
     engine().renderer.set_auto_exposure_rates(brighter as f32, darker as f32);
     1.0

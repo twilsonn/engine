@@ -8,12 +8,16 @@
 //!   B = noise erosion softness.
 //! - displacement: offsets for the 3D noise lookup, centred on 0.5; it tiles.
 //!
+//! The volumetric clouds take their whole shape from these maps
+//! (`vc_density` in shaders/env.rs). The flat deck and the ground's cloud
+//! shadows still use the procedural field.
+//!
 //! The game owns their lifetime: it loads each map (`CloudMaps::load`), binds
 //! a set (`Renderer::set_cloud_maps`) and unloads them when it is done. Until
 //! a set is bound, placeholders are: no coverage, a LUT that removes both
-//! layers and no displacement, so nothing changes for a game that never
-//! loads any. The bind group holds its own reference to each texture, so a
-//! map unloaded while bound stays alive until the next bind.
+//! layers and no displacement, so a game that loads none draws no volumetric
+//! clouds. The bind group holds its own reference to each texture, so a map
+//! unloaded while bound stays alive until the next bind.
 
 use super::cloud_noise::CloudNoise;
 
@@ -286,6 +290,25 @@ pub(super) fn procedural_sky_bind_group(
     })
 }
 
+/// RDR2's g_CloudShape until the game sets its own: layer 1 starts at
+/// coverage 0.5 and is full at 0.8 (the baked map's median is about 0.57),
+/// layer 2 is off.
+pub(super) const DEFAULT_CLOUD_SHAPE: [f32; 4] = [0.5, 0.8, 1.0, 1.0];
+
+/// `SkyUniforms::shape` from [layer 1 start, full, layer 2 start, full]:
+/// a non-finite value keeps its default, and a layer's `full` is never
+/// below its `start` (the shader divides by the gap, guarded, but a
+/// reversed pair would turn the layer inside out).
+pub(super) fn cloud_shape_uniform(v: [f32; 4]) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    for i in 0..4 {
+        out[i] = if v[i].is_finite() { v[i] } else { DEFAULT_CLOUD_SHAPE[i] };
+    }
+    out[1] = out[1].max(out[0]);
+    out[3] = out[3].max(out[2]);
+    out
+}
+
 /// The layout entries of bindings 9 to 11: plain filterable 2D textures.
 pub(super) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     [9, 10, 11].map(|binding| wgpu::BindGroupLayoutEntry {
@@ -337,6 +360,15 @@ mod tests {
         assert_eq!(sizes, [(4, 2), (2, 1), (1, 1)]);
         assert_eq!(levels[1].2, [2.5, 4.5]);
         assert_eq!(levels[2].2, [3.5]);
+    }
+
+    #[test]
+    fn cloud_shape_keeps_each_layer_in_order_and_finite() {
+        assert_eq!(cloud_shape_uniform([0.4, 0.7, 0.9, 1.0]), [0.4, 0.7, 0.9, 1.0]);
+        // Reversed: full is raised to start.
+        assert_eq!(cloud_shape_uniform([0.6, 0.3, 1.0, 0.5]), [0.6, 0.6, 1.0, 1.0]);
+        let shape = cloud_shape_uniform([f32::NAN, f32::INFINITY, 0.2, 0.3]);
+        assert_eq!(shape, [DEFAULT_CLOUD_SHAPE[0], DEFAULT_CLOUD_SHAPE[1], 0.2, 0.3]);
     }
 
     #[test]

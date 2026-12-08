@@ -870,6 +870,26 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_cloud_shape  [source: art-direction]
+        // RDR2's g_CloudShape: the coverage where each cloud layer starts and
+        // where it is full. Both 1 turns a layer off.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_shape(layer1_start: f64, layer1_full: f64, layer2_start: f64, layer2_full: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_cloud_shape", move || {
+                engine().renderer.set_cloud_shape(layer1_start as f32, layer1_full as f32, layer2_start as f32, layer2_full as f32);
+            })
+        }
+
+        // bloom_set_cloud_displacement  [source: art-direction]
+        // Metres the displacement map moves the clouds' 3D noise lookup, and
+        // the metres one tile of it spans.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_displacement(reach_metres: f64, tile_metres: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_cloud_displacement", move || {
+                engine().renderer.set_cloud_displacement(reach_metres as f32, tile_metres as f32);
+            })
+        }
+
         // bloom_set_volumetric_cloud_debug  [source: art-direction]
         // Draw a cloud map over the sky: 0 off, 1 coverage, 2 height LUT,
         // 3 displacement.

@@ -216,6 +216,22 @@ mod tests {
             std::mem::size_of::<crate::renderer::types::SkyUniforms>()
         );
     }
+
+    #[test]
+    fn volumetric_density_is_shaped_by_the_cloud_maps() {
+        let start = PROCEDURAL_SKY_SHADER_WGSL.find("fn vc_density(").expect("vc_density exists");
+        let len = PROCEDURAL_SKY_SHADER_WGSL[start..].find("\n}\n").expect("vc_density ends");
+        let body = &PROCEDURAL_SKY_SHADER_WGSL[start..start + len];
+        // RDR2's model: coverage through the height LUT and g_CloudShape,
+        // the noise lookup displaced by the displacement map.
+        for needed in ["cloud_coverage_tex", "vc_height_lut(", "u.shape", "cloud_displacement_tex", "u.displace", "cloud_shape_tex"] {
+            assert!(body.contains(needed), "vc_density reads {needed}");
+        }
+        // Not the procedural coverage or the warp noise it replaces.
+        for gone in ["cloud_density_weather_raw", "cloud_warp_tex"] {
+            assert!(!body.contains(gone), "vc_density no longer reads {gone}");
+        }
+    }
 }
 
 pub(in crate::renderer) const SKY_SHADER_WGSL: &str = "
@@ -761,6 +777,10 @@ struct SkyUniforms {
                           //     shadow, crease shading), 0 low;
                           // y = cloud map debug view (0 off, 1 coverage, 2 height LUT,
                           //     3 displacement); z = coverage-map tiles per metre; w unused
+    shape:    vec4<f32>,  // RDR2's g_CloudShape: the coverage thresholds where layer 1
+                          // starts (x) and is full (y), and layer 2's (z, w)
+    displace: vec4<f32>,  // x = displacement reach (m), y = displacement-map tiles per
+                          // metre; zw unused
 };
 
 struct SunUniforms {
@@ -882,12 +902,13 @@ fn cloud_sky_ambient(sun_dir: vec3<f32>) -> vec3<f32> {
 
 // --- Volumetric cloud layer ---------------------------------------------------
 //
-// The same deck, given depth. Each column's coverage is still the one 2D field
-// (`cloud_density_weather`) that the ground's shadows read; the 3D noise only
-// shapes the column (Schneider's Nubis model): a rounded base, tops that rise
-// as the sky closes, and edges eroded into wisps. The deck height is 40% of
-// the way up the slab, where the cloud is densest, so the ground's shadow,
-// taken there, still lands under the cloud that casts it.
+// The deck given depth, shaped by Red Dead Redemption 2's cloud model (Bauer,
+// SIGGRAPH 2019 Advances, slides 14-17; the maps are renderer/cloud_maps.rs):
+// a coverage map says where each of two layers has cloud, a height LUT how
+// tall it stands, a displacement map moves the 3D noise that erodes it into
+// separate clouds. The slab spans 40% of its thickness below the deck height
+// and 60% above. The ground's shadows still read the procedural field
+// (`cloud_shadow_at_weather`), so they no longer match these clouds.
 
 const VC_SIGMA: f32 = 0.07;        // extinction per metre at density 1 (cumulus)
 // The march probes empty sky in coarse steps without the detail noise, and
@@ -909,10 +930,6 @@ const VC_LIGHT_FIRST: f32 = 10.0;  // metres: the first light step, under the li
                                    // path (14 m) so a billow can shade the one beside it
 const VC_LIGHT_GROWTH: f32 = 2.5;  // each step this much longer: ~640 m in five
 const VC_LIGHT_DETAIL: i32 = 2;    // light steps that see the detail (high quality)
-// The cloud's edge: density rises from 0 to 1 over this much of the shape
-// value. A wide band (0.4) made the outer part of every cloud translucent,
-// which read as blur; this keeps the edge about as crisp as before.
-const VC_EDGE: f32 = 0.2;
 // How far the detail moves the edge, either way around the detail noise's
 // mean (cloud_noise.rs checks it), so the clouds keep their size; what it
 // adds stays inside the coarse probe's margin.
@@ -946,8 +963,6 @@ const VC_SHAPE_FREQ: f32 = 0.25;
 const VC_SHAPE_TEXELS: f32 = 128.0;
 const VC_DETAIL_FREQ: f32 = 4.0;
 const VC_DETAIL_TEXELS: f32 = 64.0;
-const VC_WARP_FREQ: f32 = 0.2;
-const VC_WARP_TEXELS: f32 = 64.0;
 
 // --- Cloud maps (RDR2) ---------------------------------------------------------
 
@@ -1002,19 +1017,30 @@ fn vc_debug_view(radiance: vec3<f32>, ndc: vec2<f32>, cam: vec3<f32>, dir: vec3<
     return radiance;
 }
 
-fn vc_remap(v: f32, lo: f32, hi: f32) -> f32 {
-    return clamp((v - lo) / max(hi - lo, 1e-4), 0.0, 1.0);
-}
-
 fn vc_base() -> f32 {
     return u.cloud.y - 0.4 * u.volume.y;
 }
 
+// The height LUT column the clouds read: cumulus, until the game picks the
+// weather (stage 4 of the RDR2 plan).
+const VC_WEATHER_COLUMN: f32 = 0.0;
+// The weather's cloud cover at which the coverage map is used as it is:
+// fair-weather cumulus. More cover adds to the coverage, less takes from it;
+// an unset cover (< 0) leaves it alone.
+const VC_FAIR_COVER: f32 = 0.3;
+
+// smoothstep, but a layer whose edges meet (turned off: both at 1 or more)
+// is empty rather than undefined.
+fn vc_smoothstep2(lo: vec2<f32>, hi: vec2<f32>, x: vec2<f32>) -> vec2<f32> {
+    let t = clamp((x - lo) / max(hi - lo, vec2<f32>(1e-4)), vec2<f32>(0.0), vec2<f32>(1.0));
+    return t * t * (3.0 - 2.0 * t);
+}
+
 // Density (0..1 x the density setting) at world point `p`. `detail` adds the
 // edge erosion; the light march leaves it out. `margin` dilates the shape:
-// the coarse march probes with it, since detail only ever removes cloud, so
-// a dilated undetailed probe cannot skip a thin edge that a plain density
-// probe would hit in one pixel and miss in the next (a speckled outline).
+// the coarse march probes with it, since it reads no detail, so a dilated
+// undetailed probe cannot skip a thin edge that a plain density probe would
+// hit in one pixel and miss in the next (a speckled outline).
 // `footprint` is log2 of the metres the sample stands for (a pixel's width
 // at its distance): each texture is read at the mip level where a texel is
 // that wide, so a distant cloud reads its noise filtered instead of aliased
@@ -1023,55 +1049,41 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
     let thick = u.volume.y;
     let h = (p.y - vc_base()) / thick;
     if (h <= 0.0 || h >= 1.0) { return 0.0; }
-    let raw = cloud_density_weather_raw(p.xz, u.wind.xy, u.intensity.y, u.cloud, cover);
-    // Nothing outside the 2D field's rim (raw 0), so the clouds stay over
-    // their ground shadows; the coarse probe looks a little further out.
-    if (raw <= -margin) { return 0.0; }
-    // Cumulus: a smooth dome per cloud with round lumps cut out of its
-    // surface. The dome comes from the field's raw value (0 at the rim,
-    // rising toward the core; the coverage saturates a short way in, which
-    // made a flat-topped block that only its rim could billow) and the
-    // height profile; the lumps from inverted Worley
-    // noise (1 at a cell's centre) half and a quarter of a cloud across, the
-    // cauliflower billows of a cumulus. Carving the coverage with the noise
-    // alone (Nubis style) gave smooth single lumps at this cloud size.
-    // The coverage is the field's three broad octaves
-    // (`cloud_density_weather_raw`): its fine octaves, carried up through
-    // the whole layer, became vertical streaks.
-    let r = clamp(raw * 1.2 + margin, 0.0, 1.0);
-    // Tops rise with the weather's cover, so fair-weather cumulus stay about
-    // twice as wide as tall and an overcast fills the slab. The default deck
-    // (cover < 0) is fair weather.
-    var sky_cover = cover;
-    if (sky_cover < 0.0) { sky_cover = 0.3; }
+    // The whole field drifts with the wind (RDR2 moves only the noise, so
+    // its clouds form and fade in place under a static map).
     let drift = cloud_drift(u.wind.xy, u.intensity.y, u.cloud.w);
     let q = p - vec3<f32>(drift.x, 0.0, drift.y);
-    // Broad smooth noise, a cell every ~2.5 clouds (1/cloud.z is one
-    // cloud). RGB warps where the shape and detail are read, by up to a
-    // third of a cloud, so no two clouds share a silhouette; A lets some
-    // clouds tower and keeps others flat. The 2D coverage is left unwarped
-    // here: it is what the ground's shadows read.
+    // Coverage through the LUT (slides 14-16): each layer is
+    // smoothstep(start + offset, full + offset, coverage), with the LUT's
+    // offset at this altitude; 1 removes the layer there.
+    let cov_lod = max(footprint + log2(u.quality.z * f32(textureDimensions(cloud_coverage_tex).x)), 0.0);
+    var c = textureSampleLevel(cloud_coverage_tex, cloud_noise_samp, vc_map_uv(q.xz), cov_lod).rg;
+    if (cover >= 0.0) { c = c + (cover - VC_FAIR_COVER); }
+    let lut = vc_height_lut(h, VC_WEATHER_COLUMN);
+    let layers = vc_smoothstep2(u.shape.xz + lut.rg, u.shape.yw + lut.rg, c);
+    let d = max(layers.x, layers.y);
+    // No coverage, no cloud: the erosion below only takes away, and the
+    // probe's margin must not grow cloud out of clear sky.
+    if (d <= 0.0) { return 0.0; }
+    // Displacement (slide 17): the 2D map read top-down (xz) and from the
+    // side (xy) gives a 3D offset for the noise, so no two clouds share a
+    // silhouette. Centred on 0.5.
+    let disp_lod = max(footprint + log2(u.displace.y * f32(textureDimensions(cloud_displacement_tex).x)), 0.0);
+    let from_top = textureSampleLevel(cloud_displacement_tex, cloud_noise_samp, q.xz * u.displace.y, disp_lod).rgb;
+    let from_side = textureSampleLevel(cloud_displacement_tex, cloud_noise_samp, q.xy * u.displace.y, disp_lod).rgb;
+    let qd = q + (vec3<f32>(from_top.r, from_side.g, from_top.b) - 0.5) * (2.0 * u.displace.x);
     // log2(footprint / texel) = footprint + log2(texels per metre).
     let lz = footprint + log2(u.cloud.z);
-    let wn = textureSampleLevel(cloud_warp_tex, cloud_noise_samp, q * (u.cloud.z * VC_WARP_FREQ),
-        max(lz + log2(VC_WARP_FREQ * VC_WARP_TEXELS), 0.0));
-    let qw = q + (wn.rgb - 0.5) * (0.7 / u.cloud.z);
-    // Each column rises with the dome: a third of the way at the rim, all the
-    // way at the core.
-    let top = min(mix(0.22, 1.0, clamp(sky_cover, 0.0, 1.0)) * mix(0.35, 1.0, r)
-        * mix(0.6, 1.4, wn.a), 1.0);
-    // Flat base (just above the layer's floor), rounded crown.
-    let body = r * smoothstep(0.0, 0.06, h) * (1.0 - smoothstep(top * 0.4, top, h));
-    // One shape tile spans about four clouds: B (8 cells a tile) and A (16)
-    // are billows half and a quarter of a cloud across; R (Perlin-Worley)
-    // keeps them from lining up.
-    let sn = textureSampleLevel(cloud_shape_tex, cloud_noise_samp, qw * (u.cloud.z * VC_SHAPE_FREQ),
-        max(lz + log2(VC_SHAPE_FREQ * VC_SHAPE_TEXELS), 0.0));
-    // Stretched over its real range (this mix sits in 0.40..0.64 nine times
-    // in ten), and weighted so the lumps, not the dome, shape the outer half
-    // of a cloud.
-    let billow = vc_remap(sn.b * 0.35 + sn.a * 0.45 + sn.r * 0.2, 0.42, 0.62);
-    var surface = body - (1.0 - billow) * 0.7 + margin - 0.1;
+    let n = textureSampleLevel(cloud_shape_tex, cloud_noise_samp, qd * (u.cloud.z * VC_SHAPE_FREQ),
+        max(lz + log2(VC_SHAPE_FREQ * VC_SHAPE_TEXELS), 0.0)).r;
+    // Erosion: the noise, scaled by the LUT's softness, is taken off the
+    // coverage and what is left stretched back to 0..1 (Schneider's remap).
+    // RDR2's rescale(noise, lut.b, d) read literally, (d - n) / (lut.b - n),
+    // turns the clouds inside out wherever the noise exceeds the softness,
+    // which with this noise (mean 0.67) is most of the cumulus base.
+    let e = lut.b * n;
+    let stretch = 1.0 / max(1.0 - e, 1e-3);
+    var surface = d - e + margin;
     // The detail can still add up to VC_ERODE * VC_ERODE_MEAN.
     let high = vc_high_quality();
     if (surface <= -select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high)) { return 0.0; }
@@ -1081,18 +1093,18 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
     // settle.
     let detail_fade = 1.0 - clamp(detail_lod - 2.0, 0.0, 1.0);
     if (detail && u.volume.w > 0.0 && detail_fade > 0.0) {
-        let dn = textureSampleLevel(cloud_detail_tex, cloud_noise_samp, qw * (u.cloud.z * VC_DETAIL_FREQ), detail_lod).rgb;
+        let dn = textureSampleLevel(cloud_detail_tex, cloud_noise_samp, qd * (u.cloud.z * VC_DETAIL_FREQ), detail_lod).rgb;
         // Weighted toward the finer octaves: the broadest (cells ~150 m
         // across) only made the billows bigger, not more detailed.
         let dfbm = dn.r * 0.3 + dn.g * 0.4 + dn.b * 0.3;
         // Wispy underneath, billowing on top.
         let erode = mix(dfbm, 1.0 - dfbm, clamp(h * 3.0, 0.0, 1.0));
-        // Applied to the shape before its edge is drawn: eroding the density
-        // afterwards only touched the thin rim where it was below 1.
+        // Applied before the stretch: eroding the density afterwards only
+        // touched the thin rim where it was below 1.
         surface = surface - (erode - VC_ERODE_MEAN) * select(VC_ERODE_LOW, VC_ERODE, high)
             * u.volume.w * detail_fade;
     }
-    return clamp(surface / VC_EDGE, 0.0, 1.0) * u.volume.z;
+    return clamp(surface * stretch, 0.0, 1.0) * u.volume.z;
 }
 
 // Uniform 0..1 noise per pixel (PCG hash).

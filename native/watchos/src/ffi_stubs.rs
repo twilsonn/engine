@@ -606,6 +606,12 @@
 #[no_mangle] pub extern "C" fn bloom_set_volumetric_cloud_debug(_p0: f64) -> f64 {
     0.0
 }
+#[no_mangle] pub extern "C" fn bloom_set_cloud_shape(_p0: f64, _p1: f64, _p2: f64, _p3: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_set_cloud_displacement(_p0: f64, _p1: f64) -> f64 {
+    0.0
+}
 #[no_mangle] pub extern "C" fn bloom_set_auto_exposure_rates(_p0: f64, _p1: f64) -> f64 {
     0.0
 }
