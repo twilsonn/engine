@@ -845,12 +845,20 @@ fn cloud_sky_ambient(sun_dir: vec3<f32>) -> vec3<f32> {
 // taken there, still lands under the cloud that casts it.
 
 const VC_SIGMA: f32 = 0.07;        // extinction per metre at density 1 (cumulus)
-const VC_STEPS: i32 = 80;
+// The march probes empty sky in coarse steps without the detail noise, and
+// on touching cloud steps back and walks it in fine steps (finer near the
+// camera). Fixed steps long enough to cross the sky gave a cloud two or three
+// samples: its edges came out sliced, as hatching and comb-like streaks.
+const VC_MAX_ITER: i32 = 384;
+const VC_COARSE_STEPS: f32 = 64.0; // coarse probes across the marched span
+const VC_FINE_MIN: f32 = 10.0;     // metres per fine step near the camera
+const VC_FINE_MAX: f32 = 40.0;     // ... and far away
+const VC_EMPTY_RUN: i32 = 8;       // fine steps of clear air before going coarse again
 const VC_LIGHT_STEPS: i32 = 6;
 const VC_MAX_DIST: f32 = 30000.0;  // nothing is marched beyond this
 const VC_MAX_SPAN: f32 = 4000.0;   // longest stretch of slab one ray marches: near the horizon
                                    // a longer one gets steps too coarse for the shapes
-const VC_FADE: f32 = 12000.0;      // distance haze over the clouds (until aerial perspective)
+const VC_FADE: f32 = 9000.0;       // distance haze over the clouds (until aerial perspective)
 const VC_SUN: f32 = 4.0;           // sunlight on the clouds, relative to the flat deck's lit white
 
 fn vc_remap(v: f32, lo: f32, hi: f32) -> f32 {
@@ -862,28 +870,45 @@ fn vc_base() -> f32 {
 }
 
 // Density (0..1 x the density setting) at world point `p`. `detail` adds the
-// edge erosion; the light march leaves it out.
-fn vc_density(p: vec3<f32>, cover: f32, detail: bool) -> f32 {
+// edge erosion; the light march leaves it out. `margin` dilates the shape:
+// the coarse march probes with it, since detail only ever removes cloud, so
+// a dilated undetailed probe cannot skip a thin edge that a plain density
+// probe would hit in one pixel and miss in the next (a speckled outline).
+fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32) -> f32 {
     let thick = u.volume.y;
     let h = (p.y - vc_base()) / thick;
     if (h <= 0.0 || h >= 1.0) { return 0.0; }
-    let cov = cloud_density_weather(p.xz, u.wind.xy, u.intensity.y, u.cloud, cover);
-    if (cov <= 0.02) { return 0.0; }
-    // Rounded base; tops rise with the weather's cover, so fair-weather
-    // puffs stay squat (wider than tall) and an overcast fills the slab.
-    // Within that, a column's edge is lower than its core. The default deck
-    // (cover < 0) is fair weather.
+    let raw = cloud_density_weather_raw(p.xz, u.wind.xy, u.intensity.y, u.cloud, cover);
+    // Nothing outside the 2D field's rim (raw 0), so the clouds stay over
+    // their ground shadows; the coarse probe looks a little further out.
+    if (raw <= -margin) { return 0.0; }
+    // Nubis-style carving: the 3D noise eats into the column from its
+    // coverage, so the puffs' shapes come from the noise. The coverage is the
+    // field's three broad octaves (`cloud_density_weather_raw`): its fine
+    // octaves, carried up through the whole layer, became vertical streaks.
+    // Tops rise with the weather's cover, so fair-weather puffs stay squat
+    // and an overcast fills the slab; within that a cloud's core rises
+    // higher than its edge. The default deck (cover < 0) is fair weather.
+    let cov = smoothstep(0.0, 1.0, raw + margin);
     var sky_cover = cover;
     if (sky_cover < 0.0) { sky_cover = 0.3; }
     let top = mix(0.3, 1.0, clamp(sky_cover, 0.0, 1.0)) * mix(0.6, 1.0, cov);
-    let profile = smoothstep(0.0, 0.12, h) * (1.0 - smoothstep(top * 0.5, top, h));
+    // Flat base, rounded crown.
+    let profile = smoothstep(0.0, 0.1, h) * (1.0 - smoothstep(top * 0.45, top, h));
     let drift = cloud_drift(u.wind.xy, u.intensity.y, u.cloud.w);
     let q = p - vec3<f32>(drift.x, 0.0, drift.y);
     // One shape tile spans about four clouds (1/cloud.z is one cloud).
     let sn = textureSampleLevel(cloud_shape_tex, cloud_noise_samp, q * (u.cloud.z * 0.25), 0.0);
     let wfbm = sn.g * 0.625 + sn.b * 0.25 + sn.a * 0.125;
-    let shape = vc_remap(sn.r, wfbm - 1.0, 1.0);
-    var d = vc_remap(shape * profile, 1.0 - cov, 1.0);
+    // Perlin-Worley eroded by Worley fBm lands almost entirely in 0.5..0.95;
+    // stretched over 0..1, so the 3D noise really carves the column. Left
+    // narrow, the density was nearly coverage(xz) x profile(height): clouds
+    // extruded straight up from their 2D outline.
+    let shape = vc_remap(vc_remap(sn.r, wfbm - 1.0, 1.0), 0.5, 0.95);
+    // Times the coverage, as Nubis does: wherever the noise saturates the
+    // carve alone is 1 right up to the rim, (1 - (1 - cov)) / cov, then 0
+    // past it, so a cloud ended in a vertical wall along its 2D outline.
+    var d = vc_remap(shape * profile, 1.0 - cov, 1.0) * cov;
     if (d <= 0.0) { return 0.0; }
     if (detail && u.volume.w > 0.0) {
         let dn = textureSampleLevel(cloud_detail_tex, cloud_noise_samp, q * (u.cloud.z * 2.0), 0.0).rgb;
@@ -893,6 +918,15 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool) -> f32 {
         d = vc_remap(d, erode * 0.35 * u.volume.w, 1.0);
     }
     return d * u.volume.z;
+}
+
+// Uniform 0..1 noise per pixel (PCG hash).
+fn vc_pixel_noise(px: vec2<u32>) -> f32 {
+    var h = px.x * 1664525u + px.y * 1013904223u + 374761393u;
+    h = h * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h >> 8u) / 16777216.0;
 }
 
 fn vc_hg(cos_t: f32, g: f32) -> f32 {
@@ -938,20 +972,45 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     t1 = min(t1, t0 + VC_MAX_SPAN);
     if (t1 <= t0) { return res; }
 
-    let dt = (t1 - t0) / f32(VC_STEPS);
+    let dt_coarse = clamp((t1 - t0) / VC_COARSE_STEPS, 20.0, 120.0);
     let cos_t = dot(dir, sun_dir);
-    let light_step = thick * 0.5 / f32(VC_LIGHT_STEPS);
-    var t = t0 + dt * jitter;
+    // Light steps grow geometrically (x1.6 each) from 12 m, reaching ~400 m
+    // in six; each pixel offsets them by its own jitter. Equal, fixed steps
+    // made the shadow depth jump by one step's worth wherever a cloud's far
+    // wall crossed a sample: with the sun low those jumps ran down the
+    // cloud as vertical stripes.
+    let light_jitter = fract(jitter + 0.618034);
+    var t = t0 + dt_coarse * jitter;
+    var fine = false;
+    var empty_run = 0;
     var weight = 0.0;
-    for (var i = 0; i < VC_STEPS; i = i + 1) {
+    for (var i = 0; i < VC_MAX_ITER; i = i + 1) {
+        if (t >= t1) { break; }
         let p = cam + dir * t;
-        let d = vc_density(p, cover, true);
+        if (!fine) {
+            if (vc_density(p, cover, false, 0.12) > 0.0) {
+                // Back up one probe and walk the cloud finely from there.
+                fine = true;
+                empty_run = 0;
+                t = max(t - dt_coarse, t0);
+            } else {
+                t = t + dt_coarse;
+            }
+            continue;
+        }
+        let dt = clamp(t * 0.004, VC_FINE_MIN, VC_FINE_MAX);
+        let d = vc_density(p, cover, true, 0.0);
         if (d > 0.0) {
+            empty_run = 0;
             // Optical depth toward the sun: the cloud's own shadow.
             var od = 0.0;
+            var lt = 0.0;
+            var ls = 12.0;
             for (var j = 0; j < VC_LIGHT_STEPS; j = j + 1) {
-                let lp = p + sun_dir * (light_step * (f32(j) + 0.5));
-                od = od + vc_density(lp, cover, false) * VC_SIGMA * light_step;
+                let lp = p + sun_dir * (lt + ls * light_jitter);
+                od = od + vc_density(lp, cover, false, 0.0) * VC_SIGMA * ls;
+                lt = lt + ls;
+                ls = ls * 1.6;
             }
             // Multiple scattering (Wrenninge): octaves that reach further into
             // the cloud with less light and a broader phase.
@@ -969,7 +1028,8 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             // Powder: the dark edges of a cloud seen away from the sun.
             let powder = mix(1.0 - exp(-sigma * 60.0), 1.0, 0.5 + 0.5 * cos_t);
             let h = clamp((p.y - base) / thick, 0.0, 1.0);
-            let lum = sun_rad * sun_s * powder + ambient * mix(0.55, 1.15, h);
+            // Sky light: the underside sees the dark ground, the top the sky.
+            let lum = sun_rad * sun_s * powder + ambient * mix(0.3, 1.0, h);
             // Energy-conserving step (Hillaire): what this step scatters is
             // what it takes out of the ray.
             let step_t = exp(-sigma * dt);
@@ -979,6 +1039,9 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             weight = weight + absorbed;
             res.transmittance = res.transmittance * step_t;
             if (res.transmittance < 0.01) { break; }
+        } else {
+            empty_run = empty_run + 1;
+            if (empty_run >= VC_EMPTY_RUN) { fine = false; }
         }
         t = t + dt;
     }
@@ -1065,16 +1128,23 @@ fn sky_fs(in: VsOut) -> SkyOut {
     let shade = mix(shade_grey * daylight, sky_shade, dusk);
 
     if (u.volume.x > 0.5) {
-        // Interleaved gradient noise: a per-pixel start offset that turns
-        // step banding into fine grain.
-        let jitter = fract(52.9829189 * fract(0.06711056 * in.clip_pos.x + 0.00583715 * in.clip_pos.y));
+        // A per-pixel start offset that turns what is left of the step
+        // banding into fine grain. White noise from an integer hash:
+        // interleaved gradient noise left a diagonal hatch pattern on every
+        // cloud edge, and the usual fract(sin(dot(...))) loses so much
+        // precision at pixel coordinates that it barely changed down a
+        // column, striping the clouds vertically.
+        let jitter = vc_pixel_noise(vec2<u32>(in.clip_pos.xy));
         let vc = vc_march(cam, dir, sun_dir, cover, sun_col * daylight * VC_SUN, shade, jitter);
         // Far cloud fades into what lies beyond it: the sky under fair
         // weather, the deck's own grey under a closing one, so an overcast
         // reaches the horizon instead of leaving a strip of blue below it.
         let closed = smoothstep(0.55, 0.95, cover);
         let far_col = mix(radiance, shade, closed);
-        let haze = exp(-vc.depth / VC_FADE);
+        // And over the last few degrees above the horizon, where distant
+        // cloud bases (flat, at the layer's floor) would stack into one
+        // bright line.
+        let haze = exp(-vc.depth / VC_FADE) * smoothstep(0.0, 0.12, dir.y);
         var clouded = mix(far_col, radiance * vc.transmittance + vc.scattered, haze);
         // Rays that would meet the deck only past the marched range.
         var beyond = 1.0;

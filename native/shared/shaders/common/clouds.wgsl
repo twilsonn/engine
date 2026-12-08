@@ -25,8 +25,20 @@
 // tunable — they are the same number seen from two directions, which is the
 // point.
 
+// Value of the lattice point `p` (integer-valued), 0..1. An integer hash: the
+// usual fract(sin(dot(p, k)) * 43758.5) sits on a sine of an argument in the
+// thousands, where f32 rounding decides the result, so the same corner could
+// hash differently from the two cells that share it (the compiler is free to
+// fold `i + (1, 0)` into the dot product). That left a seam along lattice
+// lines: faint in the flat deck, a wall once the volumetric layer extrudes
+// the field through its height.
 fn cloud_hash(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+    let q = bitcast<vec2<u32>>(vec2<i32>(p));
+    var h = q.x * 1597334673u ^ q.y * 3812015801u;
+    h = h * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h >> 8u) / 16777216.0;
 }
 
 fn cloud_noise(p: vec2<f32>) -> f32 {
@@ -78,12 +90,43 @@ fn cloud_drift(wind_xy: vec2<f32>, t: f32, speed: f32) -> vec2<f32> {
 fn cloud_density_weather(deck_xz: vec2<f32>, wind_xy: vec2<f32>, t: f32, cp: vec4<f32>,
                          cover: f32) -> f32 {
     let p = (deck_xz - cloud_drift(wind_xy, t, cp.w)) * cp.z;
-    let f = cloud_fbm(p);
+    return cloud_coverage_of(cloud_fbm(p), cover);
+}
+
+// For the volumetric layer: the field before its edge is smoothstepped
+// (`cloud_coverage_raw`), from its three broadest octaves only. The coverage
+// saturates at 1 across a cloud's interior, which gave every cloud a flat top;
+// the raw value keeps rising inside a cloud, so its height can follow the
+// noise's hills. The fine octaves (features down to ~1/16 of a cloud) became
+// vertical streaks when extruded through the layer; the layer's 3D noise
+// supplies that detail instead. The dropped octaves' mean (half their
+// weight) is added back, so the clouds stay where the ground's shadows are.
+fn cloud_density_weather_raw(deck_xz: vec2<f32>, wind_xy: vec2<f32>, t: f32, cp: vec4<f32>,
+                             cover: f32) -> f32 {
+    var q = (deck_xz - cloud_drift(wind_xy, t, cp.w)) * cp.z;
+    var s = 0.0;
+    var amp = 0.5;
+    for (var i = 0; i < 3; i = i + 1) {
+        s = s + amp * cloud_noise(q);
+        q = q * 2.03;
+        amp = amp * 0.5;
+    }
+    return cloud_coverage_raw(s + 0.5 * (0.0625 + 0.03125), cover);
+}
+
+// Coverage (0 clear .. 1 solid) from the deck's fBm value `f`.
+fn cloud_coverage_of(f: f32, cover: f32) -> f32 {
+    return smoothstep(0.0, 1.0, cloud_coverage_raw(f, cover));
+}
+
+// Where `f` sits across the cloud's edge: 0 at its outer rim, 1 where the
+// coverage becomes solid, beyond 1 further inside. Unclamped.
+fn cloud_coverage_raw(f: f32, cover: f32) -> f32 {
     if (cover < 0.0) {
         // The threshold is high on purpose: it buys mostly-open sky with the
         // occasional real cloud, instead of a permanent grey smear. A low
         // threshold here is what makes a procedural deck read as fog.
-        return smoothstep(0.56, 1.04, f);
+        return (f - 0.56) / 0.48;
     }
     // The noise sits around 0.48 with nearly all of it between 0.2 and 0.8.
     // Sliding the threshold through that band is what moves the sky from open
@@ -94,7 +137,7 @@ fn cloud_density_weather(deck_xz: vec2<f32>, wind_xy: vec2<f32>, t: f32, cp: vec
     // be, so a closed deck has no hole anywhere.
     let lo = mix(0.86, -0.26, c);
     let width = mix(0.42, 0.20, c);
-    return smoothstep(lo, lo + width, f);
+    return (f - lo) / width;
 }
 
 fn cloud_density(deck_xz: vec2<f32>, wind_xy: vec2<f32>, t: f32, cp: vec4<f32>) -> f32 {
