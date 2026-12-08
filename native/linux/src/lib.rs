@@ -33,6 +33,10 @@ fn map_keycode(keysym: u32) -> usize {
         0xff51 => 258,                                // XK_Left
         0xff53 => 259,                                // XK_Right
         0x20 => 32,                                   // space
+        // Punctuation: X11 keysyms for these are their ASCII codes, which are
+        // also Bloom's (keys.ts). Unmapped, they all arrived as 0 and no
+        // binding to ' , - . / ; = [ \ ] ` could fire.
+        0x27 | 0x2c..=0x2f | 0x3b | 0x3d | 0x5b..=0x5d | 0x60 => keysym as usize,
         0xff0d => 265,                                // XK_Return → Bloom ENTER
         0xff1b => 27,                                 // XK_Escape
         0xff09 => 9,                                  // XK_Tab
