@@ -454,6 +454,22 @@ mod tests {
         assert!(resolve.contains("vc_box_distance("));
     }
 
+    #[test]
+    fn light_steps_are_not_jittered() {
+        // A jittered first light step (longer than the light's mean free
+        // path) made sunlit rims flash from frame to frame.
+        let march = shader_fn("vc_march");
+        assert!(march.contains("lt + ls * 0.5"));
+        assert!(!march.contains("light_jitter"));
+    }
+
+    #[test]
+    fn distant_clouds_fade_on_a_gaussian() {
+        // exp(-d / 16 km) left clouds 10 km out at half strength, where the
+        // march's noise shows most; the gaussian keeps near ones crisp.
+        assert!(shader_fn("cloud_march_fs").contains("exp(-fade * fade)"));
+    }
+
     // CPU copies of the shader's vc_to_clip, vc_from_clip and clip, to check
     // the formulas themselves.
     fn luma(c: [f32; 3]) -> f32 {

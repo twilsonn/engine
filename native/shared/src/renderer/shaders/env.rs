@@ -885,8 +885,18 @@ const VC_LIGHT_STEPS: i32 = 5;
 const VC_MAX_DIST: f32 = 60000.0;  // nothing is marched beyond this
 const VC_MAX_SPAN: f32 = 4000.0;   // longest stretch of slab one ray marches: near the horizon
                                    // a longer one gets steps too coarse for the shapes
-const VC_FADE: f32 = 16000.0;       // distance haze over the clouds (until aerial perspective)
+const VC_FADE: f32 = 12000.0;      // distance haze over the clouds (until aerial perspective):
+                                   // gaussian, 0.94 left at 3 km, 0.64 at 8, 0.21 at 15
 const VC_SUN: f32 = 4.8;           // sunlight on the clouds, relative to the flat deck's lit white
+// The noise textures' frequencies (tiles per cloud, 1/cloud.z metres) and
+// sizes (renderer/cloud_noise.rs): together the metres per texel, from which
+// vc_density picks each texture's mip level.
+const VC_SHAPE_FREQ: f32 = 0.25;
+const VC_SHAPE_TEXELS: f32 = 128.0;
+const VC_DETAIL_FREQ: f32 = 2.0;
+const VC_DETAIL_TEXELS: f32 = 32.0;
+const VC_WARP_FREQ: f32 = 0.2;
+const VC_WARP_TEXELS: f32 = 64.0;
 
 fn vc_remap(v: f32, lo: f32, hi: f32) -> f32 {
     return clamp((v - lo) / max(hi - lo, 1e-4), 0.0, 1.0);
@@ -901,7 +911,11 @@ fn vc_base() -> f32 {
 // the coarse march probes with it, since detail only ever removes cloud, so
 // a dilated undetailed probe cannot skip a thin edge that a plain density
 // probe would hit in one pixel and miss in the next (a speckled outline).
-fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32) -> f32 {
+// `footprint` is log2 of the metres the sample stands for (a pixel's width
+// at its distance): each texture is read at the mip level where a texel is
+// that wide, so a distant cloud reads its noise filtered instead of aliased
+// (which the march's per-frame jitter turned into sparkle).
+fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f32) -> f32 {
     let thick = u.volume.y;
     let h = (p.y - vc_base()) / thick;
     if (h <= 0.0 || h >= 1.0) { return 0.0; }
@@ -933,7 +947,10 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32) -> f32 {
     // third of a cloud, so no two clouds share a silhouette; A lets some
     // clouds tower and keeps others flat. The 2D coverage is left unwarped
     // here: it is what the ground's shadows read.
-    let wn = textureSampleLevel(cloud_warp_tex, cloud_noise_samp, q * (u.cloud.z * 0.2), 0.0);
+    // log2(footprint / texel) = footprint + log2(texels per metre).
+    let lz = footprint + log2(u.cloud.z);
+    let wn = textureSampleLevel(cloud_warp_tex, cloud_noise_samp, q * (u.cloud.z * VC_WARP_FREQ),
+        max(lz + log2(VC_WARP_FREQ * VC_WARP_TEXELS), 0.0));
     let qw = q + (wn.rgb - 0.5) * (0.7 / u.cloud.z);
     // Each column rises with the dome: a third of the way at the rim, all the
     // way at the core.
@@ -944,7 +961,8 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32) -> f32 {
     // One shape tile spans about four clouds: B (8 cells a tile) and A (16)
     // are billows half and a quarter of a cloud across; R (Perlin-Worley)
     // keeps them from lining up.
-    let sn = textureSampleLevel(cloud_shape_tex, cloud_noise_samp, qw * (u.cloud.z * 0.25), 0.0);
+    let sn = textureSampleLevel(cloud_shape_tex, cloud_noise_samp, qw * (u.cloud.z * VC_SHAPE_FREQ),
+        max(lz + log2(VC_SHAPE_FREQ * VC_SHAPE_TEXELS), 0.0));
     // Stretched over its real range (this mix sits in 0.40..0.64 nine times
     // in ten), and weighted so the lumps, not the dome, shape the outer half
     // of a cloud.
@@ -952,12 +970,17 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32) -> f32 {
     let surface = body - (1.0 - billow) * 0.7 + margin;
     var d = clamp((surface - 0.1) * 6.0, 0.0, 1.0);
     if (d <= 0.0) { return 0.0; }
-    if (detail && u.volume.w > 0.0) {
-        let dn = textureSampleLevel(cloud_detail_tex, cloud_noise_samp, qw * (u.cloud.z * 2.0), 0.0).rgb;
+    let detail_lod = max(lz + log2(VC_DETAIL_FREQ * VC_DETAIL_TEXELS), 0.0);
+    // Past two levels down the detail is smaller than the pixel: fade it
+    // out, or it erodes a distant edge into a pattern the history cannot
+    // settle.
+    let detail_fade = 1.0 - clamp(detail_lod - 2.0, 0.0, 1.0);
+    if (detail && u.volume.w > 0.0 && detail_fade > 0.0) {
+        let dn = textureSampleLevel(cloud_detail_tex, cloud_noise_samp, qw * (u.cloud.z * VC_DETAIL_FREQ), detail_lod).rgb;
         let dfbm = dn.r * 0.625 + dn.g * 0.25 + dn.b * 0.125;
         // Wispy underneath, billowing on top.
         let erode = mix(dfbm, 1.0 - dfbm, clamp(h * 3.0, 0.0, 1.0));
-        d = vc_remap(d, erode * 0.6 * u.volume.w, 1.0);
+        d = vc_remap(d, erode * 0.6 * u.volume.w * detail_fade, 1.0);
     }
     return d * u.volume.z;
 }
@@ -990,9 +1013,10 @@ struct VcResult {
 };
 
 // March the slab along `dir` from `cam`, wherever the camera is: below it,
-// inside it or above it.
+// inside it or above it. `pixel_angle` is the width of the pixel the result
+// lands in, in radians: with the distance it gives each sample's footprint.
 fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
-            sun_rad: vec3<f32>, ambient: vec3<f32>, jitter: f32) -> VcResult {
+            sun_rad: vec3<f32>, ambient: vec3<f32>, jitter: f32, pixel_angle: f32) -> VcResult {
     var res: VcResult;
     res.scattered = vec3<f32>(0.0);
     res.transmittance = 1.0;
@@ -1017,12 +1041,15 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     let dt_coarse = clamp((t1 - t0) / VC_COARSE_STEPS, 20.0, 120.0);
     let cos_t = dot(dir, sun_dir);
     // Light steps grow geometrically (x1.8 each) from 2.5% of the layer's
-    // thickness, reaching about half of it in five; each pixel offsets them
-    // by its own jitter. Equal, fixed steps
-    // made the shadow depth jump by one step's worth wherever a cloud's far
-    // wall crossed a sample: with the sun low those jumps ran down the
-    // cloud as vertical stripes.
-    let light_jitter = fract(jitter + 0.618034);
+    // thickness, reaching about half of it in five, each sampled at its
+    // middle. Equal steps made the shadow depth jump by one step's worth
+    // wherever a cloud's far wall crossed a sample: with the sun low those
+    // jumps ran down the cloud as vertical stripes; the growing steps are
+    // enough to avoid them. They are not jittered: the first step (30 m) is
+    // twice the light's mean free path in a cumulus, so moving its sample
+    // from frame to frame swung a sunlit rim's brightness several-fold. The
+    // history could not average that out: it flickered (most of the frame-
+    // to-frame change on screen), and its grain hid the clouds' shading.
     var t = t0 + dt_coarse * jitter;
     var fine = false;
     var empty_run = 0;
@@ -1030,8 +1057,9 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     for (var i = 0; i < VC_MAX_ITER; i = i + 1) {
         if (t >= t1) { break; }
         let p = cam + dir * t;
+        let footprint = log2(max(t, 1.0) * pixel_angle);
         if (!fine) {
-            if (vc_density(p, cover, false, 0.12) > 0.0) {
+            if (vc_density(p, cover, false, 0.12, footprint) > 0.0) {
                 // Back up one probe and walk the cloud finely from there.
                 fine = true;
                 empty_run = 0;
@@ -1042,7 +1070,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             continue;
         }
         let dt = clamp(t * 0.006, VC_FINE_MIN, VC_FINE_MAX);
-        let d = vc_density(p, cover, true, 0.0);
+        let d = vc_density(p, cover, true, 0.0, footprint);
         if (d > 0.0) {
             empty_run = 0;
             // Optical depth toward the sun: the cloud's own shadow.
@@ -1050,8 +1078,9 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             var lt = 0.0;
             var ls = thick * 0.025;
             for (var j = 0; j < VC_LIGHT_STEPS; j = j + 1) {
-                let lp = p + sun_dir * (lt + ls * light_jitter);
-                od = od + vc_density(lp, cover, false, 0.0) * VC_SIGMA * ls;
+                let lp = p + sun_dir * (lt + ls * 0.5);
+                // A level coarser: the light steps are longer than a pixel.
+                od = od + vc_density(lp, cover, false, 0.0, footprint + 1.0) * VC_SIGMA * ls;
                 lt = lt + ls;
                 ls = ls * 1.8;
             }
@@ -1184,7 +1213,12 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
     // A cumulus' shaded side and belly are lit by the blue sky dome: bluer
     // than the flat deck's grey (reference photos put blue/red near 1.2).
     let ambient = terms.shade * vec3<f32>(0.9, 0.97, 1.12);
-    let vc = vc_march(cam, dir, sun_dir, cover, terms.sun_col * terms.daylight * VC_SUN, ambient, jitter);
+    // A history pixel (the march fills each over frames) is half of one
+    // here; `right` is scaled by tan(fovx/2), so NDC times its length is the
+    // angle.
+    let pixel_angle = abs(dpdx(in.ndc.x)) * 0.5 * length(u.right.xyz);
+    let vc = vc_march(cam, dir, sun_dir, cover, terms.sun_col * terms.daylight * VC_SUN, ambient, jitter,
+        pixel_angle);
     // Far cloud fades into what lies beyond it: the sky under fair weather,
     // the deck's own grey under a closing one, so an overcast reaches the
     // horizon instead of leaving a strip of blue below it. Both fades are
@@ -1194,8 +1228,13 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
     let closed = smoothstep(0.55, 0.95, cover);
     // Haze over distant cloud, and over the last few degrees above the
     // horizon, where distant cloud bases (flat, at the layer's floor) would
-    // stack into one bright line.
-    let haze = exp(-vc.depth / VC_FADE) * smoothstep(0.0, 0.04, dir.y);
+    // stack into one bright line. Gaussian in distance rather than
+    // exponential: the clouds overhead stay crisp, while far ones, a few
+    // history pixels across, where the march's noise and aliasing show most
+    // and the flat exp(-d / 16 km) left them at half strength at 10 km,
+    // fade into the sky.
+    let fade = vc.depth / VC_FADE;
+    let haze = exp(-fade * fade) * smoothstep(0.0, 0.04, dir.y);
     var keep = haze;
     // Rays that would meet the deck only past the marched range.
     let base = vc_base();
@@ -1377,8 +1416,13 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
         // history. From 3 out it is something else: take the clip.
         return mix(hist, clipped, smoothstep(1.5, 3.0, m));
     }
-    let kept = mix(hist, clipped, clamp(m - 1.0, 0.0, 1.0));
-    return mix(kept, cur, mix(vc_t.params.z, 1.0, smoothstep(1.0, 3.0, m)));
+    // The same tolerance for the fresh pixel: where the sunlit rims make
+    // the samples noisy, the box centre jumps from frame to frame, and
+    // taking the fresh sample whole whenever the history looked a little
+    // outside let that noise straight through as flashing blocks.
+    let reject = smoothstep(1.5, 3.0, m);
+    let kept = mix(hist, clipped, reject);
+    return mix(kept, cur, mix(vc_t.params.z, 1.0, smoothstep(2.0, 4.0, m)));
 }
 
 @fragment

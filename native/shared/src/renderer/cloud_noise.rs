@@ -13,6 +13,12 @@
 //!   like the same smooth blob repeated; A varies each cloud's height.
 //!
 //! Both tile in every axis, so the shader samples them with a repeat sampler.
+//!
+//! Each carries a full mip chain. Without one, a distant cloud (near the
+//! horizon a pixel spans hundreds of metres, a shape texel ~40 m) read the
+//! noise far below its frequency, and the march's per-frame jitter turned
+//! that aliasing into sparkle along the edges. The shader picks the level
+//! from the pixel's footprint (`vc_density` in shaders/env.rs).
 //! Baked on the CPU, split over threads, because the result is testable here
 //! and it costs a few tens of milliseconds once at startup.
 
@@ -189,6 +195,46 @@ pub(super) fn bake(size: u32, texel: fn([f32; 3]) -> [f32; 4]) -> Vec<u8> {
     out
 }
 
+/// One mip level down: each texel the mean of a 2x2x2 block. `size` is
+/// even (a power of two), so the blocks tile the volume exactly and the
+/// result still tiles.
+pub(super) fn downsample_3d(data: &[u8], size: u32) -> Vec<u8> {
+    let n = size as usize;
+    let h = (n / 2).max(1);
+    let mut out = vec![0u8; h * h * h * 4];
+    for z in 0..h {
+        for y in 0..h {
+            for x in 0..h {
+                let mut sum = [0u32; 4];
+                for k in 0..8 {
+                    let (sx, sy, sz) = (2 * x + (k & 1), 2 * y + ((k >> 1) & 1), 2 * z + (k >> 2));
+                    let i = ((sz.min(n - 1) * n + sy.min(n - 1)) * n + sx.min(n - 1)) * 4;
+                    for c in 0..4 {
+                        sum[c] += data[i + c] as u32;
+                    }
+                }
+                let o = ((z * h + y) * h + x) * 4;
+                for c in 0..4 {
+                    out[o + c] = ((sum[c] + 4) / 8) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `level0` and every level below it, down to 1x1x1.
+pub(super) fn mip_chain(level0: Vec<u8>, size: u32) -> Vec<Vec<u8>> {
+    let mut levels = vec![level0];
+    let mut s = size;
+    while s > 1 {
+        let next = downsample_3d(levels.last().expect("level 0 is there"), s);
+        levels.push(next);
+        s /= 2;
+    }
+    levels
+}
+
 /// The baked noise, kept alive for the procedural sky's bind group.
 pub(super) struct CloudNoise {
     _shape: wgpu::Texture,
@@ -200,41 +246,45 @@ pub(super) struct CloudNoise {
     pub(super) sampler: wgpu::Sampler,
 }
 
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, size: u32, data: &[u8]) -> wgpu::Texture {
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, size: u32, level0: Vec<u8>) -> wgpu::Texture {
+    let levels = mip_chain(level0, size);
     let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: size };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: extent,
-        mip_level_count: 1,
+        mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D3,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(size * 4),
-            rows_per_image: Some(size),
-        },
-        extent,
-    );
+    for (level, data) in levels.iter().enumerate() {
+        let s = (size >> level).max(1);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(s * 4),
+                rows_per_image: Some(s),
+            },
+            wgpu::Extent3d { width: s, height: s, depth_or_array_layers: s },
+        );
+    }
     texture
 }
 
 impl CloudNoise {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let shape = upload(device, queue, "cloud_shape_noise", SHAPE_SIZE, &bake(SHAPE_SIZE, shape_texel));
-        let detail = upload(device, queue, "cloud_detail_noise", DETAIL_SIZE, &bake(DETAIL_SIZE, detail_texel));
-        let warp = upload(device, queue, "cloud_warp_noise", WARP_SIZE, &bake(WARP_SIZE, warp_texel));
+        let shape = upload(device, queue, "cloud_shape_noise", SHAPE_SIZE, bake(SHAPE_SIZE, shape_texel));
+        let detail = upload(device, queue, "cloud_detail_noise", DETAIL_SIZE, bake(DETAIL_SIZE, detail_texel));
+        let warp = upload(device, queue, "cloud_warp_noise", WARP_SIZE, bake(WARP_SIZE, warp_texel));
         let shape_view = shape.create_view(&wgpu::TextureViewDescriptor::default());
         let warp_view = warp.create_view(&wgpu::TextureViewDescriptor::default());
         let detail_view = detail.create_view(&wgpu::TextureViewDescriptor::default());
@@ -245,7 +295,7 @@ impl CloudNoise {
             address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         Self { _shape: shape, _detail: detail, _warp: warp, shape_view, detail_view, warp_view, sampler }
@@ -332,6 +382,58 @@ mod tests {
         };
         for (a, b) in [(0, 1), (0, 2), (1, 2), (0, 3)] {
             assert!(corr(a, b).abs() < 0.3, "warp ch {a} and {b} correlate: {}", corr(a, b));
+        }
+    }
+
+    #[test]
+    fn mip_chain_halves_down_to_one_texel() {
+        let levels = mip_chain(bake(DETAIL_SIZE, detail_texel), DETAIL_SIZE);
+        assert_eq!(levels.len(), DETAIL_SIZE.trailing_zeros() as usize + 1);
+        for (l, data) in levels.iter().enumerate() {
+            let s = (DETAIL_SIZE >> l) as usize;
+            assert_eq!(data.len(), s * s * s * 4, "level {l}");
+        }
+    }
+
+    #[test]
+    fn each_level_keeps_its_parents_mean() {
+        let levels = mip_chain(bake(DETAIL_SIZE, detail_texel), DETAIL_SIZE);
+        let mean = |d: &[u8], c: usize| d.chunks(4).map(|t| t[c] as f64).sum::<f64>() / (d.len() / 4) as f64;
+        for l in 1..levels.len() {
+            for c in 0..3 {
+                let (a, b) = (mean(&levels[l - 1], c), mean(&levels[l], c));
+                assert!((a - b).abs() <= 1.0, "level {l} ch {c}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn downsample_averages_each_block() {
+        // A 2-texel checker of 0 and 255 is a flat 128 one level down; a
+        // filter that missed a corner of the block would leave a pattern.
+        let n = 4usize;
+        let mut data = vec![0u8; n * n * n * 4];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let v = if (x + y + z) % 2 == 0 { 255 } else { 0 };
+                    data[((z * n + y) * n + x) * 4..][..4].fill(v);
+                }
+            }
+        }
+        let half = downsample_3d(&data, n as u32);
+        assert_eq!(half.len(), 2 * 2 * 2 * 4);
+        assert!(half.iter().all(|&v| v == 128), "{half:?}");
+    }
+
+    #[test]
+    fn shader_frequencies_match_the_baked_sizes() {
+        // vc_density picks each texture's mip level from these constants:
+        // a size that drifts from them would pick the wrong level.
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        for (name, size) in [("VC_SHAPE_TEXELS", SHAPE_SIZE), ("VC_DETAIL_TEXELS", DETAIL_SIZE), ("VC_WARP_TEXELS", WARP_SIZE)] {
+            let decl = format!("const {name}: f32 = {size}.0;");
+            assert!(src.contains(&decl), "procedural sky must declare `{decl}`");
         }
     }
 
