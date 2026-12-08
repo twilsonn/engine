@@ -2575,6 +2575,22 @@
           "returns": "f64"
         },
         {
+          "name": "bloom_set_auto_exposure_rates",
+          "params": [
+            "f64",
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
+          "name": "bloom_set_auto_exposure_range",
+          "params": [
+            "f64",
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
           "name": "bloom_set_ssao_enabled",
           "params": [
             "f64"

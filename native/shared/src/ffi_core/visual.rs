@@ -824,6 +824,25 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_auto_exposure_rates  [source: art-direction]
+        // Per-frame adaptation rates for a scene that got brighter (exposure
+        // falls) and one that got darker (exposure rises).
+        #[no_mangle]
+        pub extern "C" fn bloom_set_auto_exposure_rates(brighter: f64, darker: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_auto_exposure_rates", move || {
+                engine().renderer.set_auto_exposure_rates(brighter as f32, darker as f32);
+            })
+        }
+
+        // bloom_set_auto_exposure_range  [source: art-direction]
+        // Clamp on the auto-exposure multiplier (default 0.1 .. 10).
+        #[no_mangle]
+        pub extern "C" fn bloom_set_auto_exposure_range(min: f64, max: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_auto_exposure_range", move || {
+                engine().renderer.set_auto_exposure_range(min as f32, max as f32);
+            })
+        }
+
         // bloom_set_ssao_enabled  [source: macos]
         #[no_mangle]
         pub extern "C" fn bloom_set_ssao_enabled(on: f64) -> f64 {

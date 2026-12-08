@@ -1280,7 +1280,11 @@ pub(super) struct RcasParams {
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct ExposureParams {
+    /// x = key, y = 1 adapt / -1 seed, z = min exposure, w = max exposure.
     pub(super) params: [f32; 4],
+    /// x = per-frame rate when the scene got brighter (exposure falls),
+    /// y = when it got darker (exposure rises), zw unused.
+    pub(super) rates: [f32; 4],
 }
 
 #[repr(C)]

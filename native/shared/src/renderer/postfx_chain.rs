@@ -121,6 +121,29 @@ fn exposure_update_rate(history_valid: bool, authored_rate: f32) -> f32 {
     }
 }
 
+/// The auto-exposure pass's uniforms. Invalid history seeds (y = -1); after
+/// that the shader picks `rate_brighter` or `rate_darker` by the direction
+/// the scene moved.
+#[inline]
+fn exposure_params(
+    key: f32,
+    history_valid: bool,
+    rate_brighter: f32,
+    rate_darker: f32,
+    min_exposure: f32,
+    max_exposure: f32,
+) -> ExposureParams {
+    ExposureParams {
+        params: [
+            key,
+            exposure_update_rate(history_valid, 1.0),
+            min_exposure,
+            max_exposure,
+        ],
+        rates: [rate_brighter, rate_darker, 0.0, 0.0],
+    }
+}
+
 #[inline]
 fn ssgi_composite_weight(ssgi_enabled: bool, path_tracer_owns_frame: bool) -> f32 {
     if ssgi_enabled && !path_tracer_owns_frame {
@@ -386,6 +409,39 @@ mod tests {
         assert_eq!(bloom_threshold(false, 2.0), 1.25);
         assert_eq!(bloom_threshold(false, 0.0), 50.0);
         assert_eq!(bloom_threshold(false, -1.0), 50.0);
+    }
+
+    #[test]
+    fn exposure_params_carry_both_rates_and_the_authored_range() {
+        use super::exposure_params;
+        let seeded = exposure_params(0.12, false, 0.2, 0.01, 0.5, 40.0);
+        assert_eq!(seeded.params, [0.12, -1.0, 0.5, 40.0]);
+        assert_eq!(seeded.rates[0], 0.2);
+        assert_eq!(seeded.rates[1], 0.01);
+        let adapting = exposure_params(0.12, true, 0.2, 0.01, 0.5, 40.0);
+        assert!(adapting.params[1] > 0.0);
+    }
+
+    #[test]
+    fn exposure_shader_matches_its_uniforms_and_validates() {
+        use super::ExposureParams;
+        let module = wgpu::naga::front::wgsl::parse_str(super::super::shaders::EXPOSURE_SHADER_WGSL)
+            .unwrap_or_else(|error| panic!("exposure WGSL must parse: {error:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("exposure WGSL must validate: {error:?}"));
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("ExposureParams"))
+            .expect("shader declares ExposureParams");
+        assert_eq!(
+            ty.inner.size(module.to_ctx()) as usize,
+            std::mem::size_of::<ExposureParams>()
+        );
     }
 
     #[test]
@@ -1626,10 +1682,27 @@ impl Renderer {
         self.auto_exposure_key = key.clamp(0.01, 1.0);
     }
 
-    /// Auto-exposure smoothing rate per frame. Invalid history always seeds
-    /// once; this authored rate applies to all subsequent adaptation.
+    /// Auto-exposure smoothing rate per frame, both directions. Invalid
+    /// history always seeds once; this authored rate applies to all
+    /// subsequent adaptation.
     pub fn set_auto_exposure_rate(&mut self, rate: f32) {
-        self.auto_exposure_rate = rate.clamp(0.0, 1.0);
+        self.set_auto_exposure_rates(rate, rate);
+    }
+
+    /// Per-frame auto-exposure rates for a scene that got brighter (the
+    /// exposure falls: glare fading) and one that got darker (the exposure
+    /// rises: eyes adjusting to the dark). Each 0 = frozen .. 1 = instant.
+    pub fn set_auto_exposure_rates(&mut self, brighter: f32, darker: f32) {
+        self.auto_exposure_rate = brighter.clamp(0.0, 1.0);
+        self.auto_exposure_rate_darker = darker.clamp(0.0, 1.0);
+    }
+
+    /// Auto-exposure clamp: the exposure multiplier stays within
+    /// [min, max]. Both are kept positive and in order.
+    pub fn set_auto_exposure_range(&mut self, min: f32, max: f32) {
+        let lo = min.max(1e-4);
+        self.auto_exposure_min = lo;
+        self.auto_exposure_max = max.max(lo);
     }
 
     /// Auto-exposure measure + adapt pass into the dst slot of the
@@ -1648,19 +1721,14 @@ impl Renderer {
         if self.auto_exposure {
             let composite_source = self.composite_source();
             let cache_index = composite_source.bind_group_cache_index(exposure_src_idx);
-            let ep = ExposureParams {
-                params: [
-                    self.auto_exposure_key,
-                    exposure_update_rate(self.exposure_history_valid, self.auto_exposure_rate),
-                    // Wide clamp — without SSGI, Sponza's shadowed
-                    // corridors have ~7× less average luma than its
-                    // sunlit courtyard, so exposure needs to span
-                    // the same range to keep perceived brightness
-                    // stable across rotations.
-                    0.1,
-                    10.0,
-                ],
-            };
+            let ep = exposure_params(
+                self.auto_exposure_key,
+                self.exposure_history_valid,
+                self.auto_exposure_rate,
+                self.auto_exposure_rate_darker,
+                self.auto_exposure_min,
+                self.auto_exposure_max,
+            );
             self.queue
                 .write_buffer(&self.exposure_uniform_buffer, 0, bytemuck::bytes_of(&ep));
 

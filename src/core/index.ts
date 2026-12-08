@@ -113,6 +113,8 @@ declare function bloom_set_color_grade_strength(strength: number): number;
 declare function bloom_write_color_grade_neutral(path: number, size: number): number;
 declare function bloom_set_auto_exposure_key(key: number): number;
 declare function bloom_set_auto_exposure_rate(rate: number): number;
+declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
+declare function bloom_set_auto_exposure_range(min: number, max: number): number;
 declare function bloom_set_ssao_enabled(on: number): number;
 declare function bloom_set_post_pass(source: number): number;
 declare function bloom_clear_post_pass(): number;
@@ -1082,6 +1084,25 @@ export function setAutoExposureKey(key: number): boolean {
 /** Auto-exposure adaptation rate per frame (0 = frozen, ~0.05 smooth, 1 = instant). */
 export function setAutoExposureRate(rate: number): boolean {
   return bloom_set_auto_exposure_rate(rate) !== 0;
+}
+
+/**
+ * Auto-exposure adaptation rates per frame, by direction: `brighter` when the
+ * scene got brighter and the exposure falls (glare fading, fast for an eye),
+ * `darker` when it got darker and the exposure rises (adjusting to the dark,
+ * slow). Each 0 = frozen .. 1 = instant. For a frame-rate-independent time
+ * constant `s` seconds, pass `1 - exp(-dt / s)` every frame.
+ */
+export function setAutoExposureRates(brighter: number, darker: number): boolean {
+  return bloom_set_auto_exposure_rates(brighter, darker) !== 0;
+}
+
+/**
+ * Clamp on the auto-exposure multiplier: how far it may darken a bright scene
+ * (`min`) and brighten a dark one (`max`). Default 0.1 .. 10.
+ */
+export function setAutoExposureRange(min: number, max: number): boolean {
+  return bloom_set_auto_exposure_range(min, max) !== 0;
 }
 
 /** Toggle screen-space ambient occlusion + its bilateral blur. Default on. */

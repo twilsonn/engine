@@ -668,9 +668,16 @@ pub struct Renderer {
     /// 0.18 = photography 18%-gray standard.
     pub auto_exposure_key: f32,
     /// Auto-exposure smoothing rate per frame (0 = no adapt, 0.05
-    /// = ~20-frame half-life at 60fps, 1 = instant). Only used
-    /// when auto_exposure is on.
+    /// = ~20-frame half-life at 60fps, 1 = instant) when the scene got
+    /// brighter and the exposure falls. Only used when auto_exposure is on.
     pub auto_exposure_rate: f32,
+    /// The same when the scene got darker and the exposure rises. An eye
+    /// adapts to light in about a second and to the dark far more slowly.
+    pub auto_exposure_rate_darker: f32,
+    /// Exposure multiplier clamp for auto-exposure: how far it may darken a
+    /// bright scene and brighten a dark one.
+    pub auto_exposure_min: f32,
+    pub auto_exposure_max: f32,
     /// Filmic-look composite knobs. All default to 0 (effect off)
     /// so validation parity with the path-traced reference stays
     /// bit-meaningful.
@@ -8216,6 +8223,13 @@ impl Renderer {
             // scene detail as the camera moves between bright sky
             // and dark geometry.
             auto_exposure_rate: 0.05, // ~0.3 second half-life at 60fps
+            auto_exposure_rate_darker: 0.05,
+            // Wide clamp — without SSGI, Sponza's shadowed corridors have
+            // ~7× less average luma than its sunlit courtyard, so exposure
+            // needs to span the same range to keep perceived brightness
+            // stable across rotations.
+            auto_exposure_min: 0.1,
+            auto_exposure_max: 10.0,
             chromatic_aberration: 0.0,
             vignette_strength: 0.0,
             vignette_softness: 0.25,

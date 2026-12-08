@@ -108,6 +108,8 @@ const RENDERER_STATUS_FUNCTIONS = new Set([
   'bloom_set_color_saturation',
   'bloom_set_auto_exposure_key',
   'bloom_set_auto_exposure_rate',
+  'bloom_set_auto_exposure_rates',
+  'bloom_set_auto_exposure_range',
   'bloom_set_ssao_enabled',
   'bloom_set_ssao_intensity',
   'bloom_set_ssao_radius',

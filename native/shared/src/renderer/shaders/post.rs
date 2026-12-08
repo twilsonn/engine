@@ -1401,6 +1401,9 @@ struct ExposureParams {
     /// w = max exposure clamp (prevents sun scenes from crushing
     ///     to zero).
     params: vec4<f32>,
+    /// x = rate when the scene got brighter (exposure falls),
+    /// y = rate when it got darker (exposure rises). Used unless y < 0.
+    rates: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ExposureParams;
@@ -1480,7 +1483,6 @@ fn fs_main() -> @location(0) vec4<f32> {
 
     let key = u.params.x;
     let force_refresh = u.params.y < 0.0;
-    let rate = abs(u.params.y);
     let min_e = u.params.z;
     let max_e = u.params.w;
 
@@ -1507,6 +1509,10 @@ fn fs_main() -> @location(0) vec4<f32> {
     // authored rate.
     let gap = abs(anchor - prev.r) / max(prev.r, 1e-3);
     let rate_scale = smoothstep(0.0, 0.25, gap);
+    // A brighter scene wants less exposure: that is the glare fading, which
+    // an eye does fast; adjusting to the dark is slow.
+    var rate = u.rates.y;
+    if (anchor < prev.r) { rate = u.rates.x; }
     // First frame: prev is 0; snap to target instead of crawling up.
     var smoothed = mix(prev.r, anchor, rate * rate_scale);
     if (force_refresh || prev.r < min_e * 0.5) {

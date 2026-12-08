@@ -585,6 +585,12 @@
 #[no_mangle] pub extern "C" fn bloom_set_auto_exposure_rate(_p0: f64) -> f64 {
     0.0
 }
+#[no_mangle] pub extern "C" fn bloom_set_auto_exposure_rates(_p0: f64, _p1: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_set_auto_exposure_range(_p0: f64, _p1: f64) -> f64 {
+    0.0
+}
 #[no_mangle] pub extern "C" fn bloom_set_ssao_enabled(_p0: f64) -> f64 {
     0.0
 }
