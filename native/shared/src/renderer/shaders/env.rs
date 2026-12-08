@@ -828,7 +828,11 @@ fn sky_fs(in: VsOut) -> SkyOut {
     let cc = cloud_cover_view_weather(cam, dir, sun_dir, u.wind.xy, u.intensity.y, u.cloud, cover);
     if (cc.x > 0.0) {
         let lit = cc.y * cc.y;
-        var cloud_col = mix(vec3<f32>(0.62, 0.66, 0.76), vec3<f32>(2.6, 2.5, 2.35), lit);
+        // Lit from above by what is left of the day: at dusk and at night every
+        // cloud is dark, not only the overcast ceiling below (broken cloud kept
+        // its daytime brightness and glowed against the night sky).
+        let daylight = mix(0.12, 1.0, smoothstep(-0.25, 0.1, sun_dir.y));
+        var cloud_col = mix(vec3<f32>(0.62, 0.66, 0.76), vec3<f32>(2.6, 2.5, 2.35), lit) * daylight;
         // A closing sky stops being sunlit puffs: the deck thickens, the sun
         // no longer reaches its underside, and what is seen from below is a
         // grey ceiling, darkest where it is densest.
@@ -839,9 +843,7 @@ fn sky_fs(in: VsOut) -> SkyOut {
             // the thinner cloud between them is where the light comes through.
             let core = cloud_cover_view_weather(
                 cam, dir, sun_dir, u.wind.xy, u.intensity.y, u.cloud, cover - 0.38).x;
-            // Lit from above by what is left of the day: at dusk and at night the
-            // ceiling is dark (it read as a grey day sky over a night city).
-            let daylight = mix(0.12, 1.0, smoothstep(-0.25, 0.1, sun_dir.y));
+            // `daylight` (above) darkens it too: it read as a grey day sky over a night city.
             let ceiling = mix(vec3<f32>(1.30, 1.34, 1.42), vec3<f32>(0.46, 0.49, 0.56), core)
                 * mix(0.9, 1.2, lit) * daylight;
             cloud_col = mix(cloud_col, ceiling, closed);
