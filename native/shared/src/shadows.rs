@@ -370,6 +370,11 @@ pub struct ShadowMap {
     /// Redraw the cascades beyond the first on alternate frames (default
     /// off). See `Renderer::set_shadow_cascade_stagger`.
     pub stagger: bool,
+    /// Contact-hardening softness (`Renderer::set_shadow_softness`): metres
+    /// of penumbra per metre between a caster and the surface it shadows.
+    /// 0 keeps the fixed one-texel filter. Sent to the receivers in
+    /// `light_color.w` by `set_directional_light`.
+    pub softness: f32,
     /// Frame counter for `stagger`.
     pub stagger_frame: u32,
     /// How far from the camera the cascades reach, in metres (default 80).
@@ -861,6 +866,7 @@ impl ShadowMap {
             always_fresh: false,
             distance: 80.0,
             stagger: false,
+            softness: 0.0,
             stagger_frame: 0,
             filter_4tap: cfg!(target_os = "android"),
             rendered_light_vps: None,

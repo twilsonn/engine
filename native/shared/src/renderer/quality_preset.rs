@@ -270,6 +270,17 @@ impl Renderer {
     /// 3x3-texel tent: the filter mobile renderers default to, a quarter of
     /// the cost), `false` the 16-tap Poisson disc. Default 4-tap on Android.
     /// Applies from the current frame (dir_light_count.w).
+    /// Contact-hardening sun shadows: the penumbra widens with the distance
+    /// from the caster to the receiver, `softness` metres per metre (the
+    /// tangent of the light's apparent radius: the real sun is 0.0046; 0.02
+    /// to 0.05 reads well in games). 0 (the default) keeps the fixed filter.
+    /// Clamped to 0..0.2. The width is capped at `PCSS_MAX_RADIUS` texels of
+    /// the cascade drawing it, so far cascades stay softer-looking per metre.
+    pub fn set_shadow_softness(&mut self, softness: f32) {
+        self.shadow_map.softness = if softness.is_finite() { softness.clamp(0.0, 0.2) } else { 0.0 };
+        self.lighting_uniforms.light_color[3] = self.shadow_map.softness;
+    }
+
     pub fn set_shadow_filter_4tap(&mut self, on: bool) {
         self.shadow_map.filter_4tap = on;
         self.lighting_uniforms.dir_light_count[3] = if on { 1.0 } else { 0.0 };

@@ -36,7 +36,9 @@ impl Renderer {
             (r / 255.0) as f32,
             (g / 255.0) as f32,
             (b / 255.0) as f32,
-            0.0,
+            // w: contact-hardening softness for the sun's shadow receivers.
+            // Written here because begin_drawing resets the lighting block.
+            self.shadow_map.softness,
         ];
     }
 

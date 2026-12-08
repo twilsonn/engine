@@ -531,6 +531,84 @@ fn sample_cascade(cascade: i32, shadow_uv: vec2<f32>, depth_ref: f32) -> f32 {
     return pcf_poisson16(cascade, shadow_uv, texel * radius, depth_ref) / 16.0;
 }
 
+// Contact-hardening sun shadows (PCSS: Fernando 2005), on when the game sets a
+// softness (set_shadow_softness, carried in lighting.light_color.w). A blocker
+// search finds the mean depth of the casters near this receiver; their distance
+// above it times the softness is the penumbra width, so a shadow is sharp where
+// its caster meets the ground and widens with height. The width is capped at
+// PCSS_MAX_RADIUS texels of the cascade in use, which also bounds the search.
+const PCSS_MAX_RADIUS: f32 = 8.0;
+
+// The same Poisson disc as pcf_poisson16. A switch, not an array indexed by the
+// loop counter, so it never becomes function memory (see pcf_poisson16).
+fn pcss_poisson16(i: u32) -> vec2<f32> {
+    switch (i) {
+        case 0u: { return vec2<f32>(-0.94201624, -0.39906216); }
+        case 1u: { return vec2<f32>(0.94558609, -0.76890725); }
+        case 2u: { return vec2<f32>(-0.09418410, -0.92938870); }
+        case 3u: { return vec2<f32>(0.34495938, 0.29387760); }
+        case 4u: { return vec2<f32>(-0.91588581, 0.45771432); }
+        case 5u: { return vec2<f32>(-0.81544232, -0.87912464); }
+        case 6u: { return vec2<f32>(-0.38277543, 0.27676845); }
+        case 7u: { return vec2<f32>(0.97484398, 0.75648379); }
+        case 8u: { return vec2<f32>(0.44323325, -0.97511554); }
+        case 9u: { return vec2<f32>(0.53742981, -0.47373420); }
+        case 10u: { return vec2<f32>(-0.26496911, -0.41893023); }
+        case 11u: { return vec2<f32>(0.79197514, 0.19090188); }
+        case 12u: { return vec2<f32>(-0.24188840, 0.99706507); }
+        case 13u: { return vec2<f32>(-0.81409955, 0.91437590); }
+        case 14u: { return vec2<f32>(0.19984126, 0.78641367); }
+        default: { return vec2<f32>(0.14383161, -0.14100790); }
+    }
+}
+
+// A per-pixel rotation of the disc (interleaved gradient noise, Jimenez 2014):
+// a wide penumbra then reads as fine grain instead of 16 stepped copies.
+fn pcss_rotation(frag_xy: vec2<f32>) -> mat2x2<f32> {
+    let a = 6.2831853 * fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let c = cos(a);
+    let s = sin(a);
+    return mat2x2<f32>(c, s, -s, c);
+}
+
+fn sample_cascade_pcss(
+    cascade: i32, shadow_uv: vec2<f32>, depth_ref: f32, vp: mat4x4<f32>, ndc_per_m: f32,
+    softness: f32, frag_xy: vec2<f32>,
+) -> f32 {
+    let dims = vec2<f32>(textureDimensions(shadow_tex));
+    let texel = 1.0 / dims;
+    // Metres per texel from this cascade's own projection (its x row is
+    // 2 / the ortho width), not from the split distance, which undersizes it.
+    let ndc_x_per_m = length(vec3<f32>(vp[0][0], vp[1][0], vp[2][0]));
+    let texel_m = 2.0 / (ndc_x_per_m * dims.x);
+    let rot = pcss_rotation(frag_xy);
+    let max_px = vec2<i32>(dims) - vec2<i32>(1);
+
+    var blocker_sum = 0.0;
+    var blockers = 0.0;
+    for (var i = 0u; i < 16u; i = i + 1u) {
+        let uv = shadow_uv + rot * pcss_poisson16(i) * texel * PCSS_MAX_RADIUS;
+        let px = clamp(vec2<i32>(uv * dims), vec2<i32>(0), max_px);
+        let d = textureLoad(shadow_tex, px, cascade, 0);
+        // LessEqual compare: a stored depth below the receiver's is a caster.
+        if (d < depth_ref) {
+            blocker_sum += d;
+            blockers += 1.0;
+        }
+    }
+    if (blockers < 0.5) {
+        return 1.0;
+    }
+    let caster_m = max(depth_ref - blocker_sum / blockers, 0.0) / max(ndc_per_m, 1e-6);
+    let radius = clamp(softness * caster_m / texel_m, 1.0, PCSS_MAX_RADIUS);
+    var lit = 0.0;
+    for (var i = 0u; i < 16u; i = i + 1u) {
+        let uv = shadow_uv + rot * pcss_poisson16(i) * texel * radius;
+        lit += textureSampleCompareLevel(shadow_tex, shadow_samp, uv, cascade, depth_ref);
+    }
+    return lit / 16.0;
+}
+
 // Cascaded shadow map sampling. Determines which cascade the fragment
 // belongs to based on its view-space depth, projects through that
 // cascade's VP, and performs PCF. In the band before a cascade's far split,
@@ -665,6 +743,11 @@ fn sample_shadow(world_pos: vec3<f32>, geo_n: vec3<f32>, frag_xy: vec2<f32>) -> 
     let ndc_per_m = length(vec3<f32>(vp_c[0][2], vp_c[1][2], vp_c[2][2]));
     let bias = (2.0 * fit_r / map_dim) * ndc_per_m;
     let depth_ref = light_ndc.z - bias;
+    // Contact hardening, unless the 4-tap mobile filter was asked for.
+    let softness = lighting.light_color.w;
+    if (softness > 0.0 && lighting.dir_light_count.w < 0.5) {
+        return sample_cascade_pcss(cascade, shadow_uv, depth_ref, vp_c, ndc_per_m, softness, frag_xy);
+    }
     return sample_cascade(cascade, shadow_uv, depth_ref);
 }
 

@@ -2226,6 +2226,13 @@
           "returns": "f64"
         },
         {
+          "name": "bloom_set_shadow_softness",
+          "params": [
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
           "name": "bloom_set_draw_shadow_casting",
           "params": [
             "f64"

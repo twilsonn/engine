@@ -49,6 +49,7 @@ declare function bloom_set_sharpen_strength(strength: number): number;
 declare function bloom_set_ssgi_probe_spacing(pixels: number): number;
 declare function bloom_set_shadow_distance(metres: number): number;
 declare function bloom_set_shadow_cascade_stagger(on: number): number;
+declare function bloom_set_shadow_softness(softness: number): number;
 declare function bloom_set_far_shadow(cx: number, cz: number, halfX: number, halfZ: number, yMin: number, yMax: number, refreshFrames: number): number;
 declare function bloom_far_shadow_stat(which: number): number;
 declare function bloom_set_max_texture_size(px: number): number;
@@ -876,6 +877,17 @@ export function setShadowFilter4Tap(on: boolean): boolean {
  */
 export function setShadowCascadeStagger(on: boolean): boolean {
   return bloom_set_shadow_cascade_stagger(on ? 1 : 0) !== 0;
+}
+
+/**
+ * Contact-hardening sun shadows: a shadow is sharp where its caster touches
+ * the ground and widens with the caster's height above it, by `softness`
+ * metres of penumbra per metre (the tangent of the light's apparent radius:
+ * the real sun is 0.0046, 0.02 to 0.05 reads well in games). 0, the
+ * default, keeps the fixed one-texel filter. Clamped to 0..0.2.
+ */
+export function setShadowSoftness(softness: number): boolean {
+  return bloom_set_shadow_softness(softness) !== 0;
 }
 
 /**

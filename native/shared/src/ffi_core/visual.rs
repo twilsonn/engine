@@ -399,6 +399,14 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_shadow_softness
+        #[no_mangle]
+        pub extern "C" fn bloom_set_shadow_softness(softness: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_shadow_softness", move || {
+                engine().renderer.set_shadow_softness(softness as f32);
+            })
+        }
+
         // bloom_set_draw_shadow_casting
         #[no_mangle]
         pub extern "C" fn bloom_set_draw_shadow_casting(on: f64) -> f64 {
