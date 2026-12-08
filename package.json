@@ -2592,6 +2592,46 @@
           "returns": "f64"
         },
         {
+          "name": "bloom_load_cloud_map",
+          "params": [
+            "string",
+            "f64",
+            "f64",
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
+          "name": "bloom_unload_cloud_map",
+          "params": [
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
+          "name": "bloom_set_cloud_maps",
+          "params": [
+            "f64",
+            "f64",
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
+          "name": "bloom_set_cloud_map_scale",
+          "params": [
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
+          "name": "bloom_set_volumetric_cloud_debug",
+          "params": [
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
           "name": "bloom_set_auto_exposure_rates",
           "params": [
             "f64",

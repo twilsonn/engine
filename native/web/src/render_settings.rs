@@ -348,6 +348,37 @@ pub fn bloom_set_volumetric_cloud_quality(level: f64) -> f64 {
 }
 
 #[wasm_bindgen]
+pub fn bloom_load_cloud_map(_path: f64, _format: f64, _width: f64, _height: f64) -> f64 {
+    // Needs fetch() for the file, as bloom_load_texture does.
+    0.0
+}
+
+#[wasm_bindgen]
+pub fn bloom_unload_cloud_map(handle: f64) -> f64 {
+    if engine().renderer.unload_cloud_map(handle as u32) { 1.0 } else { 0.0 }
+}
+
+#[wasm_bindgen]
+pub fn bloom_set_cloud_maps(coverage: f64, height_lut: f64, displacement: f64) -> f64 {
+    match engine().renderer.set_cloud_maps(coverage as u32, height_lut as u32, displacement as u32) {
+        Ok(()) => 1.0,
+        Err(_) => 0.0,
+    }
+}
+
+#[wasm_bindgen]
+pub fn bloom_set_cloud_map_scale(tile_metres: f64) -> f64 {
+    engine().renderer.set_cloud_map_scale(tile_metres as f32);
+    1.0
+}
+
+#[wasm_bindgen]
+pub fn bloom_set_volumetric_cloud_debug(mode: f64) -> f64 {
+    engine().renderer.set_volumetric_cloud_debug(mode as f32);
+    1.0
+}
+
+#[wasm_bindgen]
 pub fn bloom_set_auto_exposure_rates(brighter: f64, darker: f64) -> f64 {
     engine().renderer.set_auto_exposure_rates(brighter as f32, darker as f32);
     1.0

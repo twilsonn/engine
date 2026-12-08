@@ -197,6 +197,14 @@ mod tests {
         assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn cloud_sky_ambient"));
         // And can draw the deck as a volume.
         assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn vc_march"));
+        // And reads the game's cloud maps at the bindings cloud_maps.rs builds.
+        for (binding, name) in [(9, "cloud_coverage_tex"), (10, "cloud_height_lut_tex"), (11, "cloud_displacement_tex")] {
+            assert!(
+                PROCEDURAL_SKY_SHADER_WGSL.contains(&format!("@group(0) @binding({binding}) var {name}: texture_2d<f32>;")),
+                "procedural sky declares {name} at binding {binding}"
+            );
+        }
+        assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn vc_height_lut"));
         // The uniform block the shader reads is the one the renderer writes.
         let (_, ty) = module
             .types
@@ -750,7 +758,9 @@ struct SkyUniforms {
     wind:     vec4<f32>,  // xy = wind direction in the XZ plane
     volume:   vec4<f32>,  // x = volumetric on, y = thickness (m), z = density, w = detail
     quality:  vec4<f32>,  // x = volumetric quality: 1 high (detail in the cloud's own
-                          //     shadow, crease shading), 0 low; yzw unused
+                          //     shadow, crease shading), 0 low;
+                          // y = cloud map debug view (0 off, 1 coverage, 2 height LUT,
+                          //     3 displacement); z = coverage-map tiles per metre; w unused
 };
 
 struct SunUniforms {
@@ -767,6 +777,14 @@ struct SunUniforms {
 @group(0) @binding(6) var cloud_detail_tex: texture_3d<f32>;
 @group(0) @binding(7) var cloud_noise_samp: sampler;
 @group(0) @binding(8) var cloud_warp_tex: texture_3d<f32>;
+// The game's cloud maps (RDR2's model, renderer/cloud_maps.rs); placeholders
+// until it binds some. Coverage: R/G = layer 1/2, tiles, read through the
+// noise's repeat sampler. Height LUT: a column per weather type, row 0 the
+// base of the cloud band, read through lut_samp (clamped). Displacement:
+// RGB offsets centred on 0.5, tiles.
+@group(0) @binding(9) var cloud_coverage_tex: texture_2d<f32>;
+@group(0) @binding(10) var cloud_height_lut_tex: texture_2d<f32>;
+@group(0) @binding(11) var cloud_displacement_tex: texture_2d<f32>;
 
 // The volumetric clouds are marched at half resolution (`cloud_march_fs`),
 // blended with the reprojected last frames (`cloud_resolve_fs`) and sampled
@@ -930,6 +948,59 @@ const VC_DETAIL_FREQ: f32 = 4.0;
 const VC_DETAIL_TEXELS: f32 = 64.0;
 const VC_WARP_FREQ: f32 = 0.2;
 const VC_WARP_TEXELS: f32 = 64.0;
+
+// --- Cloud maps (RDR2) ---------------------------------------------------------
+
+// Coverage-map uv of a world point's xz.
+fn vc_map_uv(xz: vec2<f32>) -> vec2<f32> {
+    return xz * u.quality.z;
+}
+
+// The height LUT's `column` (weather type) at `h`, 0 at the base of the cloud
+// band and 1 at its top: on texel centres, so a column never blends into the
+// next and the top and bottom rows are reached exactly.
+fn vc_height_lut(h: f32, column: f32) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(cloud_height_lut_tex));
+    let uv = vec2<f32>(
+        (clamp(column, 0.0, size.x - 1.0) + 0.5) / size.x,
+        (clamp(h, 0.0, 1.0) * (size.y - 1.0) + 0.5) / size.y);
+    return textureSampleLevel(cloud_height_lut_tex, lut_samp, uv, 0.0);
+}
+
+// A cloud map drawn over the sky, to check what the game bound. Coverage and
+// displacement are shown where the ray meets the deck plane (above the
+// camera only); the LUT as a strip at the top of the screen, its columns
+// side by side and its base at the bottom.
+fn vc_debug_view(radiance: vec3<f32>, ndc: vec2<f32>, cam: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let mode = u.quality.y;
+    // About the daylight sky's own brightness, so the exposure and tonemap
+    // leave the values readable instead of clipping them.
+    let gain = 0.4;
+    // Sampled before branching on the ray, so the derivatives that pick the
+    // mip level are defined.
+    let t = (u.cloud.y - cam.y) / max(dir.y, 1e-3);
+    let uv = vc_map_uv(cam.xz + dir.xz * t);
+    let coverage = textureSample(cloud_coverage_tex, cloud_noise_samp, uv).rg;
+    let displacement = textureSample(cloud_displacement_tex, cloud_noise_samp, uv).rgb;
+    let on_deck = dir.y > 0.0 && t > 0.0;
+    if (mode < 1.5) {
+        if (on_deck) { return vec3<f32>(coverage, 0.0) * gain; }
+        return radiance;
+    }
+    if (mode < 2.5) {
+        // Top centre, clear of the HUD and of the ground, which covers the sky.
+        let lo = vec2<f32>(-0.2, 0.3);
+        let hi = vec2<f32>(0.2, 0.95);
+        if (all(ndc >= lo) && all(ndc <= hi)) {
+            let f = (ndc - lo) / (hi - lo);
+            let columns = f32(textureDimensions(cloud_height_lut_tex).x);
+            return vc_height_lut(f.y, floor(f.x * columns)).rgb * gain;
+        }
+        return radiance;
+    }
+    if (on_deck) { return displacement * gain; }
+    return radiance;
+}
 
 fn vc_remap(v: f32, lo: f32, hi: f32) -> f32 {
     return clamp((v - lo) / max(hi - lo, 1e-4), 0.0, 1.0);
@@ -1597,6 +1668,10 @@ fn sky_fs(in: VsOut) -> SkyOut {
     // the value. The old dither added a fixed 1/1024 from a hash linear
     // in x and y; in a dark dusk sky that was many lsbs, exposure lifted
     // it, and its low bits repeated along diagonals: visible stripes.
+    if (u.quality.y > 0.5) {
+        radiance = vc_debug_view(radiance, in.ndc, cam, dir);
+    }
+
     let dither = vc_pixel_noise(vec2<u32>(in.clip_pos.xy)) - 0.5;
     radiance = radiance * (1.0 + dither * (1.0 / 1024.0));
 

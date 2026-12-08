@@ -227,6 +227,49 @@ macro_rules! __bloom_ffi_assets {
             })
         }
 
+        // bloom_load_cloud_map  [source: art-direction]
+        // A cloud map for the volumetric clouds from a baked .raw (texels in
+        // row order, x fastest, little-endian, no header): format 1 =
+        // rg16unorm (coverage), 2 = rgba8unorm (height LUT, displacement).
+        // Returns its handle; 0, logged with the path, when the file is
+        // missing or not width x height texels of that format.
+        #[no_mangle]
+        pub extern "C" fn bloom_load_cloud_map(
+            path_ptr: *const u8,
+            format: f64,
+            width: f64,
+            height: f64,
+        ) -> f64 {
+            $crate::ffi::guard("bloom_load_cloud_map", move || {
+                let path = $crate::string_header::str_from_header(path_ptr);
+                let resolved: &str = &bloom_resolve_asset_path(path);
+                let data = match std::fs::read(resolved) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        eprintln!("bloom: cloud map '{}': {}", resolved, error);
+                        return 0.0;
+                    }
+                };
+                match engine().renderer.load_cloud_map(path, &data, format as u32, width as u32, height as u32) {
+                    Ok(handle) => handle as f64,
+                    Err(error) => {
+                        eprintln!("bloom: cloud map '{}': {}", resolved, error);
+                        0.0
+                    }
+                }
+            })
+        }
+
+        // bloom_unload_cloud_map  [source: art-direction]
+        // Free a cloud map; one still bound stays until the next
+        // bloom_set_cloud_maps. 0 when the handle is not a loaded map.
+        #[no_mangle]
+        pub extern "C" fn bloom_unload_cloud_map(handle: f64) -> f64 {
+            $crate::ffi::guard("bloom_unload_cloud_map", move || {
+                if engine().renderer.unload_cloud_map(handle as u32) { 1.0 } else { 0.0 }
+            })
+        }
+
         // bloom_get_texture_width  [source: macos]
         #[no_mangle]
         pub extern "C" fn bloom_get_texture_width(handle: f64) -> f64 {

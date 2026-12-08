@@ -115,6 +115,11 @@ declare function bloom_set_auto_exposure_key(key: number): number;
 declare function bloom_set_auto_exposure_rate(rate: number): number;
 declare function bloom_set_volumetric_clouds(on: number, thickness: number, density: number, detail: number): number;
 declare function bloom_set_volumetric_cloud_quality(level: number): number;
+declare function bloom_load_cloud_map(path: number, format: number, width: number, height: number): number;
+declare function bloom_unload_cloud_map(handle: number): number;
+declare function bloom_set_cloud_maps(coverage: number, heightLut: number, displacement: number): number;
+declare function bloom_set_cloud_map_scale(tileMetres: number): number;
+declare function bloom_set_volumetric_cloud_debug(mode: number): number;
 declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
 declare function bloom_set_auto_exposure_range(min: number, max: number): number;
 declare function bloom_set_ssao_enabled(on: number): number;
@@ -1108,6 +1113,53 @@ export function setVolumetricClouds(on: boolean, thickness: number = 600, densit
  */
 export function setVolumetricCloudQuality(level: number): boolean {
   return bloom_set_volumetric_cloud_quality(level) !== 0;
+}
+
+/** `format` codes of loadCloudMap, as a baked map's .json names them. */
+export const CloudMapFormat = {
+  /** "rg16unorm": the coverage map. */
+  Rg16Unorm: 1,
+  /** "rgba8unorm": the height LUT and displacement map. */
+  Rgba8Unorm: 2,
+} as const;
+
+/**
+ * Load a cloud map (Red Dead Redemption 2's cloud model) from a baked .raw:
+ * texels in row order, x fastest, little-endian, no header. Returns its
+ * handle, or 0 (the reason is logged with the path) when the file is missing
+ * or is not `width` x `height` texels of `format`. Free it with unloadCloudMap.
+ */
+export function loadCloudMap(path: string, format: number, width: number, height: number): number {
+  return bloom_load_cloud_map(path as any, format, width, height);
+}
+
+/** Free a cloud map; one still bound stays on screen until the next setCloudMaps. */
+export function unloadCloudMap(handle: number): boolean {
+  return bloom_unload_cloud_map(handle) !== 0;
+}
+
+/**
+ * Bind loaded cloud maps to the sky: coverage (R/G = layer 1/2), height LUT
+ * (a column per weather type, row 0 = the base of the cloud band) and
+ * displacement. 0 binds a placeholder: no coverage, a LUT that removes every
+ * layer, no displacement. False (logged) when a handle is not a loaded map.
+ */
+export function setCloudMaps(coverage: number, heightLut: number, displacement: number): boolean {
+  return bloom_set_cloud_maps(coverage, heightLut, displacement) !== 0;
+}
+
+/** Metres of ground one coverage-map tile spans (RDR2: 32000). */
+export function setCloudMapScale(tileMetres: number): boolean {
+  return bloom_set_cloud_map_scale(tileMetres) !== 0;
+}
+
+/**
+ * Draw a cloud map over the sky, to check what was bound: 0 off, 1 coverage
+ * on the deck plane (R red, G green), 2 the height LUT as a strip at the
+ * right of the screen, 3 displacement on the deck plane.
+ */
+export function setVolumetricCloudDebug(mode: number): boolean {
+  return bloom_set_volumetric_cloud_debug(mode) !== 0;
 }
 
 /**

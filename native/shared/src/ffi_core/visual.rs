@@ -844,6 +844,42 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_cloud_maps  [source: art-direction]
+        // Bind loaded cloud maps (coverage, height LUT, displacement) to the
+        // sky; 0 for one binds its placeholder. 0 back, logged, when a handle
+        // is not a loaded map: nothing changes then.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_maps(coverage: f64, height_lut: f64, displacement: f64) -> f64 {
+            $crate::ffi::guard("bloom_set_cloud_maps", move || {
+                match engine().renderer.set_cloud_maps(coverage as u32, height_lut as u32, displacement as u32) {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: set_cloud_maps: {}", error);
+                        0.0
+                    }
+                }
+            })
+        }
+
+        // bloom_set_cloud_map_scale  [source: art-direction]
+        // Metres of ground one coverage-map tile spans (RDR2: 32 km).
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_map_scale(tile_metres: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_cloud_map_scale", move || {
+                engine().renderer.set_cloud_map_scale(tile_metres as f32);
+            })
+        }
+
+        // bloom_set_volumetric_cloud_debug  [source: art-direction]
+        // Draw a cloud map over the sky: 0 off, 1 coverage, 2 height LUT,
+        // 3 displacement.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_volumetric_cloud_debug(mode: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_volumetric_cloud_debug", move || {
+                engine().renderer.set_volumetric_cloud_debug(mode as f32);
+            })
+        }
+
         // bloom_set_auto_exposure_rates  [source: art-direction]
         // Per-frame adaptation rates for a scene that got brighter (exposure
         // falls) and one that got darker (exposure rises).

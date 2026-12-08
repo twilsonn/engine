@@ -61,6 +61,7 @@ pub fn build_cooked_color_mip_chain(
 }
 mod capability_api;
 mod card_capture_pass;
+mod cloud_maps;
 mod cloud_noise;
 mod volumetric_clouds;
 use card_capture_pass::CardCaptureDraw;
@@ -1528,7 +1529,14 @@ pub struct Renderer {
     volumetric_cloud_quality: [f32; 4],
     /// The 3D noise the volumetric layer is shaped by, bound to the
     /// procedural sky. Baked once at startup.
-    _cloud_noise: cloud_noise::CloudNoise,
+    cloud_noise: cloud_noise::CloudNoise,
+    /// The game's 2D cloud maps (coverage, height LUT, displacement), bound
+    /// next to the noise; placeholders until it binds some.
+    cloud_maps: cloud_maps::CloudMaps,
+    /// [debug view, tiles per metre] in `SkyUniforms::quality.yz`: 0 off,
+    /// 1 coverage, 2 height LUT, 3 displacement; how many coverage-map tiles
+    /// span a metre.
+    cloud_map_view: [f32; 2],
     /// EN-043 — last frame's transform hash per static shadow caster, keyed by its
     /// stable identity. A caster whose transform CHANGED since last frame is
     /// promoted to the dynamic set instead of being left in the static set with a
@@ -1632,13 +1640,13 @@ pub struct Renderer {
     ground_albedo: f32,
     sky_view_dirty: bool,
     _sky_view_lut_texture: wgpu::Texture,
-    _sky_view_lut_view: wgpu::TextureView,
+    sky_view_lut_view: wgpu::TextureView,
     sky_view_compute_pipeline: LazyComputePipeline,
     _sky_view_compute_bgl: wgpu::BindGroupLayout,
     sky_view_uniform_buffer: wgpu::Buffer,
     sky_view_compute_bind_group: wgpu::BindGroup,
     procedural_sky_pipeline: LazyRenderPipeline,
-    _procedural_sky_bgl: wgpu::BindGroupLayout,
+    procedural_sky_bgl: wgpu::BindGroupLayout,
     procedural_sun_uniform_buffer: wgpu::Buffer,
     procedural_sky_bind_group: wgpu::BindGroup,
     /// Half-resolution march and temporal resolve of the volumetric clouds,
@@ -3113,6 +3121,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let cloud_map_entries = cloud_maps::layout_entries();
         let procedural_sky_bgl =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("procedural_sky_bgl"),
@@ -3201,6 +3210,11 @@ impl Renderer {
                         },
                         count: None,
                     },
+                    // The game's cloud maps: coverage, height LUT and
+                    // displacement (9, 10, 11; `cloud_maps.rs`).
+                    cloud_map_entries[0],
+                    cloud_map_entries[1],
+                    cloud_map_entries[2],
                 ],
             });
         let volumetric = volumetric_clouds::VolumetricClouds::new(
@@ -3296,48 +3310,20 @@ impl Renderer {
             },
         );
         let cloud_noise = cloud_noise::CloudNoise::new(&device, &queue);
-        let procedural_sky_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("procedural_sky_bg"),
-            layout: &procedural_sky_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: sky_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&sky_view_lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&atmosphere_lut_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: procedural_sun_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&atmosphere_transmittance_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&cloud_noise.shape_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(&cloud_noise.detail_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&cloud_noise.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&cloud_noise.warp_view),
-                },
-            ],
-        });
+        let cloud_maps = cloud_maps::CloudMaps::new(&device, &queue);
+        let procedural_sky_bind_group = cloud_maps::procedural_sky_bind_group(
+            &device,
+            &procedural_sky_bgl,
+            &cloud_maps::ProceduralSkyBindings {
+                uniforms: &sky_uniform_buffer,
+                sky_view_lut: &sky_view_lut_view,
+                lut_sampler: &atmosphere_lut_sampler,
+                sun: &procedural_sun_uniform_buffer,
+                transmittance: &atmosphere_transmittance_view,
+                noise: &cloud_noise,
+                maps: &cloud_maps,
+            },
+        );
 
         // ============================================================
         // EN-005 Phase 3 — procedural IBL. Allocate the destination
@@ -8724,7 +8710,9 @@ impl Renderer {
             weather_params: [-1.0, 0.0, 0.0, 0.0],
             volumetric_clouds: [0.0, 600.0, 1.0, 1.0],
             volumetric_cloud_quality: volumetric_clouds::quality_uniform(1.0),
-            _cloud_noise: cloud_noise,
+            cloud_noise,
+            cloud_maps,
+            cloud_map_view: [0.0, 1.0 / 32000.0],
             shadow_caster_tf: std::collections::HashSet::new(),
             foliage_wind: std::collections::HashMap::new(),
             foliage_shadow_motion: false,
@@ -8770,13 +8758,13 @@ impl Renderer {
             ground_albedo: 0.1,
             sky_view_dirty: true,
             _sky_view_lut_texture: sky_view_lut_texture,
-            _sky_view_lut_view: sky_view_lut_view,
+            sky_view_lut_view,
             sky_view_compute_pipeline,
             _sky_view_compute_bgl: sky_view_compute_bgl,
             sky_view_uniform_buffer,
             sky_view_compute_bind_group,
             procedural_sky_pipeline,
-            _procedural_sky_bgl: procedural_sky_bgl,
+            procedural_sky_bgl,
             procedural_sun_uniform_buffer,
             procedural_sky_bind_group,
             volumetric,
@@ -9471,6 +9459,53 @@ impl Renderer {
     /// probes for cloud in fewer steps, for a cheaper march.
     pub fn set_volumetric_cloud_quality(&mut self, level: f32) {
         self.volumetric_cloud_quality = volumetric_clouds::quality_uniform(level);
+    }
+
+    /// Upload a cloud map from a baked `.raw`: `format` 1 = rg16unorm
+    /// (coverage), 2 = rgba8unorm (height LUT, displacement). Returns its
+    /// handle, or why it was rejected. `label` names it in GPU tools.
+    pub fn load_cloud_map(&mut self, label: &str, bytes: &[u8], format: u32, width: u32, height: u32) -> Result<u32, String> {
+        self.cloud_maps.load(&self.device, &self.queue, label, bytes, format, width, height)
+    }
+
+    /// Free a cloud map. One still bound stays on screen until the next
+    /// `set_cloud_maps`. False when `handle` is not a loaded map.
+    pub fn unload_cloud_map(&mut self, handle: u32) -> bool {
+        self.cloud_maps.unload(handle)
+    }
+
+    /// Bind the cloud maps the sky reads; 0 binds the placeholder (no
+    /// coverage, a LUT that removes every layer, no displacement).
+    pub fn set_cloud_maps(&mut self, coverage: u32, height_lut: u32, displacement: u32) -> Result<(), String> {
+        self.cloud_maps.set_bound(coverage, height_lut, displacement)?;
+        self.procedural_sky_bind_group = cloud_maps::procedural_sky_bind_group(
+            &self.device,
+            &self.procedural_sky_bgl,
+            &cloud_maps::ProceduralSkyBindings {
+                uniforms: &self.sky_uniform_buffer,
+                sky_view_lut: &self.sky_view_lut_view,
+                lut_sampler: &self.atmosphere_lut_sampler,
+                sun: &self.procedural_sun_uniform_buffer,
+                transmittance: &self.atmosphere_transmittance_view,
+                noise: &self.cloud_noise,
+                maps: &self.cloud_maps,
+            },
+        );
+        Ok(())
+    }
+
+    /// Metres of ground one coverage-map tile spans (RDR2: 32 km).
+    pub fn set_cloud_map_scale(&mut self, tile_metres: f32) {
+        let tile = if tile_metres.is_finite() { tile_metres.max(1.0) } else { 32000.0 };
+        self.cloud_map_view[1] = 1.0 / tile;
+    }
+
+    /// Draw a cloud map over the sky instead of the clouds' look being the
+    /// only check that it arrived: 0 off, 1 coverage on the deck plane (R
+    /// red, G green), 2 the height LUT as a strip at the top of the
+    /// screen (base at the bottom), 3 displacement on the deck plane.
+    pub fn set_volumetric_cloud_debug(&mut self, mode: f32) {
+        self.cloud_map_view[0] = if mode.is_finite() { mode.round().clamp(0.0, 3.0) } else { 0.0 };
     }
 
     pub fn set_cloud_shadows(
@@ -12021,7 +12056,12 @@ impl Renderer {
             cloud: self.cloud_params,
             wind: self.lighting_uniforms.wind,
             volume: self.volumetric_clouds,
-            quality: self.volumetric_cloud_quality,
+            quality: [
+                self.volumetric_cloud_quality[0],
+                self.cloud_map_view[0],
+                self.cloud_map_view[1],
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

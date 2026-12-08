@@ -591,6 +591,21 @@
 #[no_mangle] pub extern "C" fn bloom_set_volumetric_cloud_quality(_p0: f64) -> f64 {
     0.0
 }
+#[no_mangle] pub extern "C" fn bloom_load_cloud_map(_p0: i64, _p1: f64, _p2: f64, _p3: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_unload_cloud_map(_p0: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_set_cloud_maps(_p0: f64, _p1: f64, _p2: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_set_cloud_map_scale(_p0: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_set_volumetric_cloud_debug(_p0: f64) -> f64 {
+    0.0
+}
 #[no_mangle] pub extern "C" fn bloom_set_auto_exposure_rates(_p0: f64, _p1: f64) -> f64 {
     0.0
 }
