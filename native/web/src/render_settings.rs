@@ -157,6 +157,11 @@ pub fn bloom_set_shadow_distance(metres: f64) -> f64 {
     1.0
 }
 #[wasm_bindgen]
+pub fn bloom_set_shadow_softness(softness: f64) -> f64 {
+    engine().renderer.set_shadow_softness(softness as f32);
+    1.0
+}
+#[wasm_bindgen]
 pub fn bloom_set_ssao_downscale(divisor: f64) -> f64 {
     engine()
         .renderer
