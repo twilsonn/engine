@@ -82,6 +82,14 @@ pub(super) struct VolumetricClouds {
     prev_basis: [[f32; 4]; 3],
 }
 
+/// `SkyUniforms::quality` for a quality level: x = 1 high, 0 low. Anything
+/// from 0.5 up is high; not a number (a bad value from script) is high, the
+/// default, rather than silently the cheap march.
+pub(super) fn quality_uniform(level: f32) -> [f32; 4] {
+    let high = level.is_nan() || level >= 0.5;
+    [if high { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
+}
+
 /// The history's size for a `w` x `h` render: about half, and even, so the
 /// march target (half of it) covers exactly the same screen as the history.
 pub(super) fn half_size(w: u32, h: u32) -> (u32, u32) {
@@ -452,6 +460,34 @@ mod tests {
         let resolve = shader_fn("cloud_resolve_fs");
         assert!(!resolve.contains("return clipped;"));
         assert!(resolve.contains("vc_box_distance("));
+    }
+
+    #[test]
+    fn quality_is_high_or_low() {
+        assert_eq!(quality_uniform(1.0)[0], 1.0);
+        assert_eq!(quality_uniform(0.0)[0], 0.0);
+        assert_eq!(quality_uniform(0.49)[0], 0.0);
+        assert_eq!(quality_uniform(7.0)[0], 1.0);
+        assert_eq!(quality_uniform(-3.0)[0], 0.0);
+        assert_eq!(quality_uniform(f32::NAN)[0], 1.0);
+    }
+
+    #[test]
+    fn low_quality_skips_the_costly_terms() {
+        // The quality switch must reach the march: detail in the light
+        // steps and the crease probe only when high.
+        let march = shader_fn("vc_march");
+        assert!(march.contains("let high = vc_high_quality();"));
+        assert!(march.contains("high && j < VC_LIGHT_DETAIL"));
+        assert!(march.contains("if (high) {"));
+    }
+
+    #[test]
+    fn detail_erodes_the_shape_before_its_edge() {
+        // Eroding after the edge only touched the thin rim below density 1.
+        let density = shader_fn("vc_density");
+        assert!(density.contains("surface = surface - (erode - VC_ERODE_MEAN)"));
+        assert!(!density.contains("d = vc_remap(d, erode"));
     }
 
     #[test]

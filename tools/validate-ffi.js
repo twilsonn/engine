@@ -110,6 +110,7 @@ const RENDERER_STATUS_FUNCTIONS = new Set([
   'bloom_set_auto_exposure_rate',
   'bloom_set_auto_exposure_rates',
   'bloom_set_volumetric_clouds',
+  'bloom_set_volumetric_cloud_quality',
   'bloom_set_auto_exposure_range',
   'bloom_set_ssao_enabled',
   'bloom_set_ssao_intensity',

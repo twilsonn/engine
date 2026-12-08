@@ -6,8 +6,9 @@
 //!
 //! - shape, 128³ RGBA8: R = Perlin-Worley (billowy, connected), G/B/A =
 //!   Worley fBm at three frequencies, used to erode R into puffs.
-//! - detail, 32³ RGBA8: R/G/B = Worley fBm at three higher frequencies, for
-//!   the wisps along a cloud's edge. A is unused.
+//! - detail, 64³ RGBA8: R/G/B = Worley fBm at three higher frequencies, for
+//!   the wisps and small billows in a cloud's outer band. A is unused. At
+//!   32³ its finest octave had one texel per cell, which came out as mush.
 //! - warp, 64³ RGBA8: four independent Perlin fBm channels. RGB shift where
 //!   the shape and detail are read (a domain warp), so clouds stop looking
 //!   like the same smooth blob repeated; A varies each cloud's height.
@@ -23,7 +24,7 @@
 //! and it costs a few tens of milliseconds once at startup.
 
 pub(super) const SHAPE_SIZE: u32 = 128;
-pub(super) const DETAIL_SIZE: u32 = 32;
+pub(super) const DETAIL_SIZE: u32 = 64;
 pub(super) const WARP_SIZE: u32 = 64;
 
 /// A 32-bit integer hash (PCG output permutation) of three lattice
@@ -435,6 +436,25 @@ mod tests {
             let decl = format!("const {name}: f32 = {size}.0;");
             assert!(src.contains(&decl), "procedural sky must declare `{decl}`");
         }
+    }
+
+    #[test]
+    fn erosion_is_centred_on_the_detail_noise_mean() {
+        // The shader moves a cloud's edge by (erode - VC_ERODE_MEAN), so the
+        // clouds keep their size on average; the mean of its detail mix
+        // (and of 1 - mix, used higher up) must sit close to that constant.
+        let data = bake(DETAIL_SIZE, detail_texel);
+        let n = (data.len() / 4) as f64;
+        let mean = data
+            .chunks(4)
+            .map(|t| (t[0] as f64 * 0.3 + t[1] as f64 * 0.4 + t[2] as f64 * 0.3) / 255.0)
+            .sum::<f64>()
+            / n;
+        println!("detail mix mean {mean:.4}");
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        let line = src.lines().find(|l| l.starts_with("const VC_ERODE_MEAN")).expect("VC_ERODE_MEAN");
+        let c: f64 = line.split('=').nth(1).unwrap().trim().trim_end_matches(';').parse().unwrap();
+        assert!((c - mean).abs() < 0.03, "VC_ERODE_MEAN {c} vs detail mean {mean}");
     }
 
     #[test]

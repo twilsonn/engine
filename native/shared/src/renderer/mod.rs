@@ -1524,6 +1524,8 @@ pub struct Renderer {
     weather_params: [f32; 4],
     /// Volumetric cloud layer, as `SkyUniforms::volume`. Off by default.
     volumetric_clouds: [f32; 4],
+    /// Its quality, as `SkyUniforms::quality`. High by default.
+    volumetric_cloud_quality: [f32; 4],
     /// The 3D noise the volumetric layer is shaped by, bound to the
     /// procedural sky. Baked once at startup.
     _cloud_noise: cloud_noise::CloudNoise,
@@ -8721,6 +8723,7 @@ impl Renderer {
             cloud_params: [0.0, 420.0, 0.0035, 8.0],
             weather_params: [-1.0, 0.0, 0.0, 0.0],
             volumetric_clouds: [0.0, 600.0, 1.0, 1.0],
+            volumetric_cloud_quality: volumetric_clouds::quality_uniform(1.0),
             _cloud_noise: cloud_noise,
             shadow_caster_tf: std::collections::HashSet::new(),
             foliage_wind: std::collections::HashMap::new(),
@@ -9461,6 +9464,13 @@ impl Renderer {
             density.max(0.0),
             detail.clamp(0.0, 1.0),
         ];
+    }
+
+    /// Volumetric cloud quality: 1 (high, the default) lets the detail noise
+    /// shade the clouds and darkens their creases; 0 (low) leaves both out and
+    /// probes for cloud in fewer steps, for a cheaper march.
+    pub fn set_volumetric_cloud_quality(&mut self, level: f32) {
+        self.volumetric_cloud_quality = volumetric_clouds::quality_uniform(level);
     }
 
     pub fn set_cloud_shadows(
@@ -11476,6 +11486,7 @@ impl Renderer {
             cloud: self.cloud_params,
             wind: self.lighting_uniforms.wind,
             volume: [0.0; 4],
+            quality: [0.0; 4],
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -12010,6 +12021,7 @@ impl Renderer {
             cloud: self.cloud_params,
             wind: self.lighting_uniforms.wind,
             volume: self.volumetric_clouds,
+            quality: self.volumetric_cloud_quality,
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

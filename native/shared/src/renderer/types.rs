@@ -606,6 +606,9 @@ pub(super) struct SkyUniforms {
     /// z = density multiplier, w = detail erosion (0..1). Off draws the
     /// flat deck.
     pub(super) volume: [f32; 4],
+    /// x = volumetric cloud quality: 1 high, 0 low
+    /// (`volumetric_clouds::quality_uniform`). yzw unused.
+    pub(super) quality: [f32; 4],
 }
 
 // EN-005 Phase 2 — uniforms for the procedural sky path.

@@ -749,6 +749,8 @@ struct SkyUniforms {
     cloud:    vec4<f32>,  // x = shadow strength, y = deck height, z = scale, w = drift speed
     wind:     vec4<f32>,  // xy = wind direction in the XZ plane
     volume:   vec4<f32>,  // x = volumetric on, y = thickness (m), z = density, w = detail
+    quality:  vec4<f32>,  // x = volumetric quality: 1 high (detail in the cloud's own
+                          //     shadow, crease shading), 0 low; yzw unused
 };
 
 struct SunUniforms {
@@ -875,13 +877,44 @@ const VC_SIGMA: f32 = 0.07;        // extinction per metre at density 1 (cumulus
 // camera). Fixed steps long enough to cross the sky gave a cloud two or three
 // samples: its edges came out sliced, as hatching and comb-like streaks.
 const VC_MAX_ITER: i32 = 384;
-const VC_COARSE_STEPS: f32 = 64.0; // coarse probes across the marched span
+const VC_COARSE_STEPS: f32 = 64.0; // coarse probes across the marched span (high quality)
+const VC_COARSE_STEPS_LOW: f32 = 48.0;
 // Fine steps a little under a tenth of a billow (a quarter of a ~1.2 km
 // cloud) near the camera, longer far away where a pixel spans more.
 const VC_FINE_MIN: f32 = 16.0;     // metres per fine step near the camera
 const VC_FINE_MAX: f32 = 64.0;     // ... and far away
+const VC_FINE_MIN_LOW: f32 = 24.0; // the same at low quality
+const VC_FINE_MAX_LOW: f32 = 80.0;
 const VC_EMPTY_RUN: i32 = 8;       // fine steps of clear air before going coarse again
 const VC_LIGHT_STEPS: i32 = 5;
+const VC_LIGHT_FIRST: f32 = 10.0;  // metres: the first light step, under the light's mean free
+                                   // path (14 m) so a billow can shade the one beside it
+const VC_LIGHT_GROWTH: f32 = 2.5;  // each step this much longer: ~640 m in five
+const VC_LIGHT_DETAIL: i32 = 2;    // light steps that see the detail (high quality)
+// The cloud's edge: density rises from 0 to 1 over this much of the shape
+// value. A wide band (0.4) made the outer part of every cloud translucent,
+// which read as blur; this keeps the edge about as crisp as before.
+const VC_EDGE: f32 = 0.2;
+// How far the detail moves the edge, either way around the detail noise's
+// mean (cloud_noise.rs checks it), so the clouds keep their size; what it
+// adds stays inside the coarse probe's margin.
+const VC_ERODE: f32 = 0.5;
+const VC_ERODE_LOW: f32 = 0.24;    // low quality: within the narrower probe margin
+const VC_ERODE_MEAN: f32 = 0.5;
+// The coarse probe dilates the shape by this much: it reads no detail, so it
+// must reach as far as the detail can add (VC_ERODE * VC_ERODE_MEAN). A wider
+// margin starts the fine walk further out round every cloud, which is most
+// of what the stronger erosion costs: low quality keeps the narrow one.
+const VC_PROBE_MARGIN: f32 = 0.25;
+const VC_PROBE_MARGIN_LOW: f32 = 0.12;
+
+fn vc_high_quality() -> bool {
+    return u.quality.x > 0.5;
+}
+// Crease shading: the sky light on a point dims with the cloud above it,
+// probed this far up.
+const VC_AO_PROBE: f32 = 150.0;
+const VC_AO: f32 = 0.4;
 const VC_MAX_DIST: f32 = 60000.0;  // nothing is marched beyond this
 const VC_MAX_SPAN: f32 = 4000.0;   // longest stretch of slab one ray marches: near the horizon
                                    // a longer one gets steps too coarse for the shapes
@@ -893,8 +926,8 @@ const VC_SUN: f32 = 4.8;           // sunlight on the clouds, relative to the fl
 // vc_density picks each texture's mip level.
 const VC_SHAPE_FREQ: f32 = 0.25;
 const VC_SHAPE_TEXELS: f32 = 128.0;
-const VC_DETAIL_FREQ: f32 = 2.0;
-const VC_DETAIL_TEXELS: f32 = 32.0;
+const VC_DETAIL_FREQ: f32 = 4.0;
+const VC_DETAIL_TEXELS: f32 = 64.0;
 const VC_WARP_FREQ: f32 = 0.2;
 const VC_WARP_TEXELS: f32 = 64.0;
 
@@ -967,9 +1000,10 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
     // in ten), and weighted so the lumps, not the dome, shape the outer half
     // of a cloud.
     let billow = vc_remap(sn.b * 0.35 + sn.a * 0.45 + sn.r * 0.2, 0.42, 0.62);
-    let surface = body - (1.0 - billow) * 0.7 + margin;
-    var d = clamp((surface - 0.1) * 6.0, 0.0, 1.0);
-    if (d <= 0.0) { return 0.0; }
+    var surface = body - (1.0 - billow) * 0.7 + margin - 0.1;
+    // The detail can still add up to VC_ERODE * VC_ERODE_MEAN.
+    let high = vc_high_quality();
+    if (surface <= -select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high)) { return 0.0; }
     let detail_lod = max(lz + log2(VC_DETAIL_FREQ * VC_DETAIL_TEXELS), 0.0);
     // Past two levels down the detail is smaller than the pixel: fade it
     // out, or it erodes a distant edge into a pattern the history cannot
@@ -977,12 +1011,17 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
     let detail_fade = 1.0 - clamp(detail_lod - 2.0, 0.0, 1.0);
     if (detail && u.volume.w > 0.0 && detail_fade > 0.0) {
         let dn = textureSampleLevel(cloud_detail_tex, cloud_noise_samp, qw * (u.cloud.z * VC_DETAIL_FREQ), detail_lod).rgb;
-        let dfbm = dn.r * 0.625 + dn.g * 0.25 + dn.b * 0.125;
+        // Weighted toward the finer octaves: the broadest (cells ~150 m
+        // across) only made the billows bigger, not more detailed.
+        let dfbm = dn.r * 0.3 + dn.g * 0.4 + dn.b * 0.3;
         // Wispy underneath, billowing on top.
         let erode = mix(dfbm, 1.0 - dfbm, clamp(h * 3.0, 0.0, 1.0));
-        d = vc_remap(d, erode * 0.6 * u.volume.w * detail_fade, 1.0);
+        // Applied to the shape before its edge is drawn: eroding the density
+        // afterwards only touched the thin rim where it was below 1.
+        surface = surface - (erode - VC_ERODE_MEAN) * select(VC_ERODE_LOW, VC_ERODE, high)
+            * u.volume.w * detail_fade;
     }
-    return d * u.volume.z;
+    return clamp(surface / VC_EDGE, 0.0, 1.0) * u.volume.z;
 }
 
 // Uniform 0..1 noise per pixel (PCG hash).
@@ -1038,11 +1077,11 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     t1 = min(t1, t0 + VC_MAX_SPAN);
     if (t1 <= t0) { return res; }
 
-    let dt_coarse = clamp((t1 - t0) / VC_COARSE_STEPS, 20.0, 120.0);
+    let high = vc_high_quality();
+    let dt_coarse = clamp((t1 - t0) / select(VC_COARSE_STEPS_LOW, VC_COARSE_STEPS, high), 20.0, 120.0);
     let cos_t = dot(dir, sun_dir);
-    // Light steps grow geometrically (x1.8 each) from 2.5% of the layer's
-    // thickness, reaching about half of it in five, each sampled at its
-    // middle. Equal steps made the shadow depth jump by one step's worth
+    // Light steps grow geometrically (VC_LIGHT_GROWTH) from VC_LIGHT_FIRST,
+    // reaching about half the layer in five, each sampled at its middle. Equal steps made the shadow depth jump by one step's worth
     // wherever a cloud's far wall crossed a sample: with the sun low those
     // jumps ran down the cloud as vertical stripes; the growing steps are
     // enough to avoid them. They are not jittered: the first step (30 m) is
@@ -1059,7 +1098,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
         let p = cam + dir * t;
         let footprint = log2(max(t, 1.0) * pixel_angle);
         if (!fine) {
-            if (vc_density(p, cover, false, 0.12, footprint) > 0.0) {
+            if (vc_density(p, cover, false, select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high), footprint) > 0.0) {
                 // Back up one probe and walk the cloud finely from there.
                 fine = true;
                 empty_run = 0;
@@ -1069,20 +1108,23 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             }
             continue;
         }
-        let dt = clamp(t * 0.006, VC_FINE_MIN, VC_FINE_MAX);
+        let dt = clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high));
         let d = vc_density(p, cover, true, 0.0, footprint);
         if (d > 0.0) {
             empty_run = 0;
             // Optical depth toward the sun: the cloud's own shadow.
             var od = 0.0;
             var lt = 0.0;
-            var ls = thick * 0.025;
+            var ls = VC_LIGHT_FIRST;
             for (var j = 0; j < VC_LIGHT_STEPS; j = j + 1) {
                 let lp = p + sun_dir * (lt + ls * 0.5);
-                // A level coarser: the light steps are longer than a pixel.
-                od = od + vc_density(lp, cover, false, 0.0, footprint + 1.0) * VC_SIGMA * ls;
+                // The first steps see the detail (high quality), so the small
+                // billows shade each other; further out it would be lost in
+                // the long steps. A level coarser: the steps outgrow a pixel.
+                let with_detail = high && j < VC_LIGHT_DETAIL;
+                od = od + vc_density(lp, cover, with_detail, 0.0, footprint + 1.0) * VC_SIGMA * ls;
                 lt = lt + ls;
-                ls = ls * 1.8;
+                ls = ls * VC_LIGHT_GROWTH;
             }
             // Multiple scattering (Wrenninge): octaves that reach further into
             // the cloud with less light and a broader phase.
@@ -1101,7 +1143,15 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             let powder = mix(1.0 - exp(-sigma * 60.0), 1.0, 0.5 + 0.5 * cos_t);
             let h = clamp((p.y - base) / thick, 0.0, 1.0);
             // Sky light: the underside sees the dark ground, the top the sky.
-            let lum = sun_rad * sun_s * powder + ambient * mix(0.2, 1.0, h);
+            // Creases (high quality): less sky reaches a point with cloud
+            // above it, which shades the folds between billows and the
+            // bellies under them instead of lighting them all alike.
+            var occ = 1.0;
+            if (high) {
+                let above = vc_density(p + vec3<f32>(0.0, VC_AO_PROBE, 0.0), cover, false, 0.0, footprint + 2.0);
+                occ = exp(-above * VC_AO);
+            }
+            let lum = sun_rad * sun_s * powder + ambient * mix(0.2, 1.0, h) * occ;
             // Energy-conserving step (Hillaire): what this step scatters is
             // what it takes out of the ray.
             let step_t = exp(-sigma * dt);

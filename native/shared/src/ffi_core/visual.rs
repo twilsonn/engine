@@ -834,6 +834,16 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_volumetric_cloud_quality  [source: art-direction]
+        // Volumetric cloud quality: 1 high (detail shades the clouds, creases
+        // darken), 0 low (a cheaper march without them).
+        #[no_mangle]
+        pub extern "C" fn bloom_set_volumetric_cloud_quality(level: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_volumetric_cloud_quality", move || {
+                engine().renderer.set_volumetric_cloud_quality(level as f32);
+            })
+        }
+
         // bloom_set_auto_exposure_rates  [source: art-direction]
         // Per-frame adaptation rates for a scene that got brighter (exposure
         // falls) and one that got darker (exposure rises).
