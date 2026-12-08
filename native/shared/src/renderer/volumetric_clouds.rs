@@ -502,6 +502,16 @@ mod tests {
     }
 
     #[test]
+    fn sky_dither_is_hashed_and_relative() {
+        // A fixed dither from a hash linear in x and y striped the dark
+        // dusk sky diagonally once exposure lifted it.
+        let sky = shader_fn("sky_fs");
+        assert!(sky.contains("vc_pixel_noise(vec2<u32>(in.clip_pos.xy))"));
+        assert!(sky.contains("radiance * (1.0 + dither"));
+        assert!(!sky.contains("31337u"));
+    }
+
+    #[test]
     fn light_steps_are_not_jittered() {
         // A jittered first light step (longer than the light's mean free
         // path) made sunlit rims flash from frame to frame.

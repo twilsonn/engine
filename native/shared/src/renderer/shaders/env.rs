@@ -1593,13 +1593,12 @@ fn sky_fs(in: VsOut) -> SkyOut {
     // EN-005 Phase 4 — sub-LSB dither to break up the banding that
     // Rgba16Float storage produces in low-frequency regions like the
     // zenith (where sky color changes < 1 lsb across many pixels).
-    // Pseudo-blue-noise via the integer bit-mash of fragment coords;
-    // amplitude scaled to ~1/2 lsb of the smallest channel so it
-    // disappears once quantised.
-    let dither_seed = vec2<u32>(u32(in.clip_pos.x), u32(in.clip_pos.y));
-    let h = (dither_seed.x * 1597u + dither_seed.y * 31337u) ^ (dither_seed.x * 71u + dither_seed.y * 113u);
-    let dither = (f32(h & 0xFFu) / 255.0 - 0.5) * (1.0 / 1024.0);
-    radiance = radiance + vec3<f32>(dither);
+    // Half an lsb either way, relative: a half float's lsb is 2^-10 of
+    // the value. The old dither added a fixed 1/1024 from a hash linear
+    // in x and y; in a dark dusk sky that was many lsbs, exposure lifted
+    // it, and its low bits repeated along diagonals: visible stripes.
+    let dither = vc_pixel_noise(vec2<u32>(in.clip_pos.xy)) - 0.5;
+    radiance = radiance * (1.0 + dither * (1.0 / 1024.0));
 
     var out: SkyOut;
     out.color = vec4<f32>(radiance, 1.0);
