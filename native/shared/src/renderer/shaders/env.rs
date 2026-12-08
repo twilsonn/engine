@@ -181,6 +181,21 @@ mod tests {
         assert!(PREFILTER_SHADER_WGSL.contains("texel_solid_angle"));
         assert!(PREFILTER_SHADER_WGSL.contains("source_lod"));
     }
+
+    #[test]
+    fn procedural_sky_shader_validates_with_dusk_cloud_tint() {
+        let module = wgpu::naga::front::wgsl::parse_str(PROCEDURAL_SKY_SHADER_WGSL)
+            .unwrap_or_else(|error| panic!("procedural sky WGSL must parse: {error:?}"));
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("procedural sky WGSL must validate: {error:?}"));
+        // Clouds take their colour from the atmosphere at dusk.
+        assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn cloud_sun_tint"));
+        assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn cloud_sky_ambient"));
+    }
 }
 
 pub(in crate::renderer) const SKY_SHADER_WGSL: &str = "
@@ -774,6 +789,36 @@ fn sample_transmittance(r: f32, mu: f32) -> vec3<f32> {
     return textureSampleLevel(transmittance_lut, lut_samp, vec2<f32>(uu, v), 0.0).rgb;
 }
 
+// Cloud colour from the atmosphere itself, so the clouds follow the same sunset
+// the sky shows instead of staying white against it (no new uniforms: both
+// LUTs are already bound to this pass).
+//
+// The colour of the sunlight that reaches the deck: the transmittance from the
+// deck toward the sun, divided by that of a sun overhead so a high sun is
+// white and the day's clouds keep their colour. A deck in the air still sees
+// a sun just below the ground's horizon, which is the afterglow.
+fn cloud_sun_tint(sun_dir: vec3<f32>, deck_y: f32) -> vec3<f32> {
+    let r = GROUND_R + max(deck_y, 0.0) * 0.001;
+    let t = sample_transmittance(r, sun_dir.y);
+    let t_zenith = max(sample_transmittance(r, 1.0), vec3<f32>(1e-4));
+    return clamp(t / t_zenith, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// The sky light that reaches a cloud's shaded side, as sky-view LUT radiance
+// (before the pass's intensity scale): the zenith and the low sky under the
+// sun, which at dusk is what turns the undersides pink and violet, and after
+// it fades with the sky instead of leaving grey cloud over a black night.
+fn cloud_sky_ambient(sun_dir: vec3<f32>) -> vec3<f32> {
+    let zenith = textureSampleLevel(sky_view_lut, lut_samp, dir_to_sky_uv(vec3<f32>(0.0, 1.0, 0.0)), 0.0).rgb;
+    var flat_sun = vec2<f32>(sun_dir.x, sun_dir.z);
+    if (dot(flat_sun, flat_sun) < 1e-6) { flat_sun = vec2<f32>(1.0, 0.0); }
+    flat_sun = normalize(flat_sun);
+    // About 8 degrees up, toward the sun.
+    let low = normalize(vec3<f32>(flat_sun.x * 0.99, 0.14, flat_sun.y * 0.99));
+    let glow = textureSampleLevel(sky_view_lut, lut_samp, dir_to_sky_uv(low), 0.0).rgb;
+    return (zenith + glow) * 0.5;
+}
+
 struct SkyOut {
     @location(0) color: vec4<f32>,
     @location(1) material: vec2<f32>,
@@ -832,7 +877,24 @@ fn sky_fs(in: VsOut) -> SkyOut {
         // cloud is dark, not only the overcast ceiling below (broken cloud kept
         // its daytime brightness and glowed against the night sky).
         let daylight = mix(0.12, 1.0, smoothstep(-0.25, 0.1, sun_dir.y));
-        var cloud_col = mix(vec3<f32>(0.62, 0.66, 0.76), vec3<f32>(2.6, 2.5, 2.35), lit) * daylight;
+        // Low sun: the shaded side takes the sky's light and the sunlit side
+        // the sunlight's colour, added on top. A high sun (dusk = 0) gives
+        // exactly the day's mix of white puffs and cool grey shade.
+        let dusk = 1.0 - smoothstep(0.05, 0.35, sun_dir.y);
+        let sun_tint = mix(vec3<f32>(1.0), cloud_sun_tint(sun_dir, u.cloud.y), dusk);
+        // Brighten the reddened sunlight to the square root of its luminance:
+        // the transmittance alone turns sunset clouds dull brown rather than
+        // the glowing orange the eye sees against a darkening sky, and the
+        // root still falls to 0 as the sun leaves the deck.
+        let tint_lum = dot(sun_tint, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let sun_col = sun_tint / sqrt(max(tint_lum, 1e-6));
+        let shade_grey = vec3<f32>(0.62, 0.66, 0.76);
+        // Slightly brighter than the sky behind; the floor keeps a faint
+        // night deck rather than holes cut out of the dark.
+        let sky_shade = max(cloud_sky_ambient(sun_dir) * u.intensity.x * 1.2, shade_grey * 0.03);
+        let shade = mix(shade_grey * daylight, sky_shade, dusk);
+        let sunlit = (vec3<f32>(2.6, 2.5, 2.35) - shade_grey) * sun_col * daylight;
+        var cloud_col = shade + sunlit * lit;
         // A closing sky stops being sunlit puffs: the deck thickens, the sun
         // no longer reaches its underside, and what is seen from below is a
         // grey ceiling, darkest where it is densest.
@@ -844,8 +906,10 @@ fn sky_fs(in: VsOut) -> SkyOut {
             let core = cloud_cover_view_weather(
                 cam, dir, sun_dir, u.wind.xy, u.intensity.y, u.cloud, cover - 0.38).x;
             // `daylight` (above) darkens it too: it read as a grey day sky over a night city.
+            // Its sunlit top is out of sight; the dusk reaches it as the colour
+            // of the light coming through.
             let ceiling = mix(vec3<f32>(1.30, 1.34, 1.42), vec3<f32>(0.46, 0.49, 0.56), core)
-                * mix(0.9, 1.2, lit) * daylight;
+                * mix(0.9, 1.2, lit) * daylight * mix(vec3<f32>(1.0), sun_col, 0.6);
             cloud_col = mix(cloud_col, ceiling, closed);
         }
         radiance = mix(radiance, cloud_col, cc.x);
