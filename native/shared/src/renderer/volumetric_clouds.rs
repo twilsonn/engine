@@ -1283,28 +1283,20 @@ mod tests {
     }
 
     #[test]
-    fn the_band_is_a_shell_round_the_planet_with_no_span_cut() {
-        // HZD 2015 / Nubis 2017: the march, the density's height and the
-        // shadow map all use the shell (cloud_shell_tests.rs checks its
-        // geometry), so the ground's shadows stay under the clouds.
+    fn the_band_is_flat_and_drawn_to_a_radius_round_the_camera() {
+        // The user's choice (T5): no planet curvature, no 4 km span cut;
+        // every ray is bounded by VC_DRAW_RADIUS of horizontal distance
+        // (cloud_layer_tests.rs checks the geometry and the fade), so a
+        // camera inside or above the band (a plane) is bounded alike.
         let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
-        assert!(src.contains("const VC_PLANET_R: f32 = 6360000.0;"), "the sky's planet radius, in metres");
+        assert!(!src.contains("VC_PLANET_R") && !src.contains("vc_shell_"), "a flat band");
         assert!(!src.contains("VC_MAX_SPAN"), "no cut of a ray's stretch of slab");
-        assert!(shader_fn("vc_march").contains("vc_shell_span("));
-        assert!(shader_fn("vc_density").contains("vc_shell_height("));
-        assert!(shader_fn("cloud_shadow_fs").contains("vc_shell_height("));
-    }
-
-    #[test]
-    fn the_march_stops_at_the_draw_distance_along_the_ray_and_fades_into_it() {
-        // Option A (T5; cloud_shell_tests.rs checks the fade itself): the
-        // march ends at VC_DRAW_DIST along the ray, wherever the camera is,
-        // and its extinction fades out before it. The overcast fill past the
-        // drawn range ramps over the same distances.
         let march = shader_fn("vc_march");
-        assert!(march.contains("vc_shell_span(cam, dir, base, top, VC_DRAW_DIST)"));
-        assert!(march.contains("vc_draw_fade(t)"));
-        assert!(shader_fn("vc_march_ray").contains("1.0 - vc_draw_fade(fill_depth)"));
+        assert!(march.contains("vc_layer_span(cam, dir, base, top, VC_DRAW_RADIUS)"));
+        assert!(march.contains("vc_draw_fade(t * flat)"), "extinction fades by horizontal distance");
+        assert!(shader_fn("vc_density").contains("(p.y - vc_base()) / thick"));
+        // The overcast fill past the drawn range ramps over the same radius.
+        assert!(shader_fn("vc_march_ray").contains("1.0 - vc_draw_fade(fill_radius)"));
     }
 
     #[test]

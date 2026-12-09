@@ -820,7 +820,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 // drift apart — which is exactly how they got out of sync in the first place.
 pub(in crate::renderer) const PROCEDURAL_SKY_SHADER_WGSL: &str = concat!(
     include_str!("../../../shaders/common/clouds.wgsl"),
-    include_str!("../../../shaders/common/cloud_shell.wgsl"),
+    include_str!("../../../shaders/common/cloud_layer.wgsl"),
     r#"
 struct SkyUniforms {
     // xyz = camera basis (pre-scaled by tan(fovy/2) and aspect).
@@ -1052,8 +1052,8 @@ fn vc_high_quality() -> bool {
 // probed this far up.
 const VC_AO_PROBE: f32 = 150.0;
 const VC_AO: f32 = 0.4;
-// Probes at least this many metres apart per metre of distance: the shell's
-// rays near the horizon cross the band for up to VC_DRAW_DIST (a flat slab's
+// Probes at least this many metres apart per metre of distance: rays near
+// the horizon cross the band out to VC_DRAW_RADIUS (they used to be
 // were cut at 4 km), where a pixel is already metres wide.
 const VC_COARSE_GROW: f32 = 0.005; // a probe every 75 m at 15 km
 // A still view keeps a history this many times further outside the box than
@@ -1156,8 +1156,7 @@ fn vc_cam() -> vec3<f32> {
 // camera ray's pixel), or 0 for the sharp surface.
 fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f32, edge: f32) -> f32 {
     let thick = u.volume.y;
-    // Heights on the shell round the planet (cloud_shell.wgsl).
-    let h = (vc_shell_height(p, vc_cam()) - vc_base()) / thick;
+    let h = (p.y - vc_base()) / thick;
     if (h <= 0.0 || h >= 1.0) { return 0.0; }
     // The whole field drifts with the wind (RDR2 moves only the noise, so
     // its clouds form and fade in place under a static map).
@@ -1284,7 +1283,7 @@ struct VcResult {
     scattered: vec3<f32>,
     transmittance: f32,
     depth: f32,  // transmittance-weighted distance to the cloud, 0 if none
-    entry: f32,  // where the ray enters the band (VC_NO_SHELL if never), marched or not
+    entry: f32,  // where the ray enters the band (VC_NO_ENTRY if never), marched or not
 };
 
 // Optical depth from `p` toward the sun (Nubis 2017's light cone). Steps
@@ -1358,16 +1357,18 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     res.scattered = vec3<f32>(0.0);
     res.transmittance = 1.0;
     res.depth = 0.0;
-    res.entry = VC_NO_SHELL;
+    res.entry = VC_NO_ENTRY;
     let thick = u.volume.y;
     // Only the part of the band the weather fills: a thin layer high in a
     // deep band is entered nearer and left sooner.
     let base = vc_base() + thick * u.weather.x;
     let top = vc_base() + thick * u.weather.y;
     if (top <= base) { return res; }
-    // The shell bounds every ray, the level ones too (cloud_shell.wgsl),
-    // and cloud is drawn only to VC_DRAW_DIST along it, fading out before.
-    let span = vc_shell_span(cam, dir, base, top, VC_DRAW_DIST);
+    // Cloud is drawn to VC_DRAW_RADIUS of horizontal distance round the
+    // camera, fading out before it (cloud_layer.wgsl): that bounds every
+    // ray, the level ones too, without cutting any to a fixed stretch.
+    let span = vc_layer_span(cam, dir, base, top, VC_DRAW_RADIUS);
+    let flat = length(dir.xz);
     res.entry = span.x;
     let t0 = span.x;
     let t1 = span.y;
@@ -1405,7 +1406,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
         let dt = dt_fine;
         // The edge filtered over the pixel, not the step: the jitter and the
         // history already spread the step's samples along the ray.
-        let d = vc_density(p, cover, true, 0.0, footprint, max(t, 1.0) * pixel_angle) * vc_draw_fade(t);
+        let d = vc_density(p, cover, true, 0.0, footprint, max(t, 1.0) * pixel_angle) * vc_draw_fade(t * flat);
         if (d > 0.0) {
             empty_run = 0;
             // Optical depth toward the sun: the cloud's own shadow.
@@ -1425,7 +1426,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             let sigma = d * VC_SIGMA;
             // Powder: the dark edges of a cloud seen away from the sun.
             let powder = mix(1.0 - exp(-sigma * 60.0), 1.0, 0.5 + 0.5 * cos_t);
-            let h = clamp((vc_shell_height(p, cam) - base) / thick, 0.0, 1.0);
+            let h = clamp((p.y - base) / thick, 0.0, 1.0);
             // Sky light: the underside sees the dark ground, the top the sky.
             // Creases (high quality): less sky reaches a point with cloud
             // above it, which shades the folds between billows and the
@@ -1560,15 +1561,11 @@ fn cloud_shadow_fs(in: VsOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
     let base_xz = u.displace.zw + (uv - 0.5) * CLOUD_SHADOW_EXTENT;
     // Through the part of the band the weather fills (the march's span),
-    // along the sun ray that leaves this point of the base: the ray the
-    // ground follows up to the flat base (cloud_shadow_from_map). The band is
-    // the shell's (cloud_shell.wgsl), lower here by the curvature's `drop`
-    // (2.5 m at the map's corners), so the march starts that much earlier.
+    // along the sun ray that leaves this point of the base. The map's 8 km
+    // square lies inside the draw radius, so every texel sees the whole band.
     let span = u.weather.y - u.weather.x;
     if (span <= 0.0) { return vec4<f32>(1.0); }
-    let flat_base = vec3<f32>(base_xz.x, vc_base(), base_xz.y);
-    let drop = vc_shell_height(flat_base, vc_cam()) - vc_base();
-    let start = flat_base + sun_dir * ((u.volume.y * u.weather.x - drop) / sun_dir.y);
+    let start = vec3<f32>(base_xz.x, vc_base(), base_xz.y) + sun_dir * (u.volume.y * u.weather.x / sun_dir.y);
     let step = u.volume.y * span / sun_dir.y / f32(CLOUD_SHADOW_STEPS);
     // The noise read at the texel's footprint or the step, whichever is wider.
     let texel = CLOUD_SHADOW_EXTENT / CLOUD_SHADOW_SIZE;
@@ -1730,10 +1727,13 @@ fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, still_jitter: f
     var fill = 0.0;
     var fill_depth = 0.0;
     if (cam.y < base) {
-        // Where a level ray meets the base, near enough (the shell's horizon).
-        let horizon = sqrt(2.0 * VC_PLANET_R * (base - cam.y));
-        fill_depth = min(vc.entry, horizon);
-        fill = 1.0 - vc_draw_fade(fill_depth);
+        // Ramped by where the ray enters the band, horizontally, as the
+        // clouds fade. Hazed as if no further than where the planet's curve
+        // would hide the base (sqrt(2 R h), ~118 km): the flat band's entry
+        // runs to infinity at the horizon, past where the LUTs make sense.
+        let fill_radius = vc.entry * length(dir.xz);
+        fill = 1.0 - vc_draw_fade(fill_radius);
+        fill_depth = min(vc.entry, sqrt(2000.0 * GROUND_R * (base - cam.y)));
     }
     let keep = 1.0 - fill;
     let color = keep * vc.scattered + fill * closed * terms.shade;
