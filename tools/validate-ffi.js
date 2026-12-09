@@ -119,6 +119,8 @@ const RENDERER_STATUS_FUNCTIONS = new Set([
   'bloom_set_cloud_time',
   'bloom_set_cloud_shape',
   'bloom_set_cloud_displacement',
+  'bloom_set_cloud_tuning',
+  'bloom_reset_cloud_history',
   'bloom_set_auto_exposure_range',
   'bloom_set_ssao_enabled',
   'bloom_set_ssao_intensity',

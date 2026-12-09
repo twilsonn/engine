@@ -2681,6 +2681,26 @@
           "returns": "f64"
         },
         {
+          "name": "bloom_set_cloud_tuning",
+          "params": [
+            "f64",
+            "f64",
+            "f64",
+            "f64",
+            "f64",
+            "f64",
+            "f64",
+            "f64",
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
+          "name": "bloom_reset_cloud_history",
+          "params": [],
+          "returns": "f64"
+        },
+        {
           "name": "bloom_set_auto_exposure_rates",
           "params": [
             "f64",

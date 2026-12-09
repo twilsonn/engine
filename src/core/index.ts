@@ -126,6 +126,11 @@ declare function bloom_set_volumetric_cloud_reference(rays: number): number;
 declare function bloom_set_cloud_time(seconds: number): number;
 declare function bloom_set_cloud_shape(layer1Start: number, layer1Full: number, layer2Start: number, layer2Full: number): number;
 declare function bloom_set_cloud_displacement(reachMetres: number, tileMetres: number): number;
+declare function bloom_set_cloud_tuning(
+  sigma: number, erode: number, erosionGain: number, shapeFreq: number, detailFreq: number,
+  ao: number, layerSpread: number, sun: number, ambient: number,
+): number;
+declare function bloom_reset_cloud_history(): number;
 declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
 declare function bloom_set_auto_exposure_range(min: number, max: number): number;
 declare function bloom_set_ssao_enabled(on: number): number;
@@ -1226,6 +1231,34 @@ export function setCloudShape(layer1Start: number, layer1Full: number, layer2Sta
  */
 export function setCloudDisplacement(reachMetres: number, tileMetres: number): boolean {
   return bloom_set_cloud_displacement(reachMetres, tileMetres) !== 0;
+}
+
+/**
+ * The volumetric clouds' shape and lighting constants, for tuning them live
+ * (a dev panel). Defaults, the values the clouds were tuned with:
+ * `sigma` 0.07 (extinction per metre at density 1), `erode` 0.5 (how far
+ * the detail noise moves the edge, high quality), `erosionGain` 2 (how far
+ * past the height LUT's softness the shape noise erodes), `shapeFreq` 1 and
+ * `detailFreq` 4 (noise tiles per 1/featureScale metres), `ao` 0.4 (crease
+ * darkening), `layerSpread` 0.5 (octaves apart two cloud distances are
+ * different layers to the history), `sun` 4.8 (sunlight on the clouds),
+ * `ambient` 1 (multiplier on the sky light on their shaded side). A value
+ * that is not finite keeps its default.
+ */
+export function setCloudTuning(
+  sigma: number, erode: number, erosionGain: number, shapeFreq: number, detailFreq: number,
+  ao: number, layerSpread: number, sun: number, ambient: number,
+): boolean {
+  return bloom_set_cloud_tuning(sigma, erode, erosionGain, shapeFreq, detailFreq, ao, layerSpread, sun, ambient) !== 0;
+}
+
+/**
+ * Start the volumetric clouds' history afresh next frame, as after a camera
+ * cut, so a change to them (a tuning slider) shows at once instead of
+ * blending in over half a second.
+ */
+export function resetCloudHistory(): boolean {
+  return bloom_reset_cloud_history() !== 0;
 }
 
 /**

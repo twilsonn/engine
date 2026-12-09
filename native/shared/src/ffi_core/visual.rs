@@ -926,6 +926,29 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_cloud_tuning  [source: art-direction]
+        // The volumetric clouds' shape and lighting constants (a dev
+        // panel's sliders); see Renderer::set_cloud_tuning. A value that is
+        // not finite keeps its default.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_tuning(
+            sigma: f64, erode: f64, erosion_gain: f64, shape_freq: f64, detail_freq: f64, ao: f64, layer_spread: f64, sun: f64, ambient: f64,
+        ) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_cloud_tuning", move || {
+                engine().renderer.set_cloud_tuning([sigma as f32, erode as f32, erosion_gain as f32, shape_freq as f32, detail_freq as f32, ao as f32, layer_spread as f32, sun as f32, ambient as f32]);
+            })
+        }
+
+        // bloom_reset_cloud_history  [source: art-direction]
+        // Start the volumetric clouds' history afresh next frame, so a
+        // change to them shows at once instead of blending in.
+        #[no_mangle]
+        pub extern "C" fn bloom_reset_cloud_history() -> f64 {
+            $crate::ffi::guard_applied("bloom_reset_cloud_history", move || {
+                engine().renderer.reset_cloud_history();
+            })
+        }
+
         // bloom_set_cloud_displacement  [source: art-direction]
         // Metres the displacement map moves the clouds' 3D noise lookup, and
         // the metres one tile of it spans.

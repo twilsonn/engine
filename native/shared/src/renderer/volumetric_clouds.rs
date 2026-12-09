@@ -359,6 +359,95 @@ pub(super) fn quality_uniform(level: f32) -> [f32; 4] {
     [if high { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
 }
 
+/// The volumetric clouds' shape and lighting constants, live-tunable
+/// (`Renderer::set_cloud_tuning`, a dev panel's sliders) and sent in
+/// `SkyUniforms::tune`. The defaults are the values the march was tuned
+/// with when they were shader constants, so an untouched tuning draws the
+/// same picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CloudTuning {
+    /// Extinction per metre at density 1 (cumulus).
+    pub(super) sigma: f32,
+    /// How far the detail noise moves the edge (high quality; low keeps
+    /// its own narrower erosion).
+    pub(super) erode: f32,
+    /// How far past the height LUT's softness the shape noise may erode.
+    pub(super) erosion_gain: f32,
+    /// Shape-noise tiles per 1/featureScale metres.
+    pub(super) shape_freq: f32,
+    /// Detail-noise tiles per 1/featureScale metres.
+    pub(super) detail_freq: f32,
+    /// Crease darkening: the sky light dims by exp(-density above x ao).
+    pub(super) ao: f32,
+    /// Octaves apart two cloud distances must be to count as different
+    /// layers of cloud in the history (`vc_same_layer`).
+    pub(super) layer_spread: f32,
+    /// Sunlight on the clouds, relative to the flat deck's lit white.
+    pub(super) sun: f32,
+    /// Multiplier on the sky light that reaches the clouds' shaded side.
+    pub(super) ambient: f32,
+}
+
+/// Texels a side of the shape and detail noise (cloud_noise.rs;
+/// `VC_SHAPE_TEXELS` / `VC_DETAIL_TEXELS` in the shader).
+const SHAPE_TEXELS: f32 = 128.0;
+const DETAIL_TEXELS: f32 = 64.0;
+
+impl Default for CloudTuning {
+    fn default() -> Self {
+        Self {
+            sigma: 0.07,
+            erode: 0.5,
+            erosion_gain: 2.0,
+            shape_freq: 1.0,
+            detail_freq: 4.0,
+            ao: 0.4,
+            layer_spread: 0.5,
+            sun: 4.8,
+            ambient: 1.0,
+        }
+    }
+}
+
+impl CloudTuning {
+    /// From [sigma, erode, erosion gain, shape freq, detail freq, ao, layer
+    /// spread, sun, ambient]. A value that is not finite keeps its default
+    /// (a bad slider from script must not blank the sky); negatives are 0,
+    /// and the noise frequencies stay above 0 (the march divides by them).
+    pub(super) fn new(v: [f32; 9]) -> Self {
+        let d = Self::default();
+        let pick = |x: f32, default: f32, floor: f32| if x.is_finite() { x.max(floor) } else { default };
+        Self {
+            sigma: pick(v[0], d.sigma, 0.0),
+            erode: pick(v[1], d.erode, 0.0),
+            erosion_gain: pick(v[2], d.erosion_gain, 0.0),
+            shape_freq: pick(v[3], d.shape_freq, 1e-3),
+            detail_freq: pick(v[4], d.detail_freq, 1e-3),
+            ao: pick(v[5], d.ao, 0.0),
+            layer_spread: pick(v[6], d.layer_spread, 0.0),
+            sun: pick(v[7], d.sun, 0.0),
+            ambient: pick(v[8], d.ambient, 0.0),
+        }
+    }
+
+    /// `SkyUniforms::tune`: [sigma, erode, erosion gain, ambient], [shape
+    /// freq, detail freq, log2(shape freq x its texels), the same for the
+    /// detail], [ao, layer spread, sun, 0]. The mip biases are taken here,
+    /// exactly, as the shader folded them from its constants before.
+    pub(super) fn uniform(&self) -> [[f32; 4]; 3] {
+        [
+            [self.sigma, self.erode, self.erosion_gain, self.ambient],
+            [
+                self.shape_freq,
+                self.detail_freq,
+                (self.shape_freq * SHAPE_TEXELS).log2(),
+                (self.detail_freq * DETAIL_TEXELS).log2(),
+            ],
+            [self.ao, self.layer_spread, self.sun, 0.0],
+        ]
+    }
+}
+
 /// The history's size for a `w` x `h` render: the render's, rounded up to a
 /// multiple of four, so the quarter-resolution grid the march samples (half
 /// a side) and its checkerboard (half the grid's width) cover exactly the
@@ -868,11 +957,69 @@ impl Renderer {
         // the normal march afresh.
         vc.history_valid = reference <= 0.0;
     }
+
+    /// Start the clouds' history afresh next frame, as after a cut: a dev
+    /// panel's slider changes the clouds faster than the history (an eighth
+    /// of each fresh sample) catches up, which smears the change over
+    /// half a second.
+    pub fn reset_cloud_history(&mut self) {
+        self.volumetric.history_valid = false;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_tuning_defaults_are_the_constants_the_march_was_tuned_with() {
+        // The picture before the tuning moved into the uniform: extinction
+        // 0.07/m, detail erosion 0.5, erosion gain 2, shape noise a tile per
+        // 1/featureScale, detail 4 tiles, crease darkening 0.4, layers half
+        // an octave apart, sun 4.8, ambient as cloud_terms gives it.
+        let t = CloudTuning::default();
+        assert_eq!(
+            [t.sigma, t.erode, t.erosion_gain, t.shape_freq, t.detail_freq, t.ao, t.layer_spread, t.sun, t.ambient],
+            [0.07, 0.5, 2.0, 1.0, 4.0, 0.4, 0.5, 4.8, 1.0]
+        );
+        let u = t.uniform();
+        assert_eq!(u[0], [0.07, 0.5, 2.0, 1.0]);
+        // The noise's mip bias is log2(tiles x texels), exact on the CPU:
+        // the shader's constant log2(128) and log2(256) were folded too.
+        assert_eq!(u[1], [1.0, 4.0, 7.0, 8.0]);
+        assert_eq!(u[2], [0.4, 0.5, 4.8, 0.0]);
+    }
+
+    #[test]
+    fn cloud_tuning_keeps_the_default_for_a_bad_value_and_floors_the_rest() {
+        let t = CloudTuning::new([f32::NAN, -1.0, 3.0, 0.0, 8.0, f32::INFINITY, -0.5, 2.0, 0.5]);
+        let d = CloudTuning::default();
+        assert_eq!(t.sigma, d.sigma, "NaN keeps the default");
+        assert_eq!(t.erode, 0.0, "negative erosion is none");
+        assert_eq!(t.erosion_gain, 3.0);
+        assert!(t.shape_freq > 0.0, "a zero frequency would divide by zero");
+        assert_eq!(t.detail_freq, 8.0);
+        assert_eq!(t.ao, d.ao, "infinity keeps the default");
+        assert_eq!(t.layer_spread, 0.0);
+        assert_eq!([t.sun, t.ambient], [2.0, 0.5]);
+        assert_eq!(t.uniform()[1][3], (8.0f32 * 64.0).log2());
+    }
+
+    #[test]
+    fn the_march_reads_its_tuning_from_the_uniform() {
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        for gone in ["const VC_SIGMA", "const VC_ERODE:", "const VC_EROSION_GAIN", "const VC_SHAPE_FREQ",
+            "const VC_DETAIL_FREQ", "const VC_AO:", "const VC_LAYER_SPREAD", "const VC_SUN:"] {
+            assert!(!src.contains(gone), "{gone} is the uniform's now");
+        }
+        assert!(src.contains("tune: array<vec4<f32>, 3>,"), "SkyUniforms carries the tuning");
+        assert!(shader_fn("vc_same_layer").contains("vc_layer_spread()"));
+        assert!(shader_fn("vc_light_depth").contains("vc_sigma()"));
+        assert!(shader_fn("vc_march_ray").contains("vc_sun()"));
+        assert!(shader_fn("vc_march_ray").contains("vc_ambient()"));
+        // The coarse probe dilates as far as the detail can add.
+        assert!(shader_fn("vc_probe_margin").contains("vc_erode() * VC_ERODE_MEAN"));
+    }
 
     #[test]
     fn the_history_is_the_render_rounded_to_four_and_never_zero() {
@@ -969,7 +1116,7 @@ mod tests {
         // depth 0, goes with any).
         let layer = shader_fn("vc_same_layer");
         assert!(layer.contains("a <= 0.0 || b <= 0.0"));
-        assert!(layer.contains("abs(log2(a / b)) < VC_LAYER_SPREAD"));
+        assert!(layer.contains("abs(log2(a / b)) < vc_layer_spread()"));
         let resolve = shader_fn("cloud_resolve_fs");
         assert!(resolve.contains("vc_same_layer(r.depth, ref_depth)"), "the box is depth aware");
         let est = shader_fn("vc_estimate");

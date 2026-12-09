@@ -1557,6 +1557,9 @@ pub struct Renderer {
     /// [reach (m), tiles per metre] of the displacement map, as
     /// `SkyUniforms::displace.xy`.
     cloud_displacement: [f32; 2],
+    /// The volumetric clouds' shape and lighting tuning, as
+    /// `SkyUniforms::tune` (`set_cloud_tuning`).
+    cloud_tuning: volumetric_clouds::CloudTuning,
     /// EN-043 — last frame's transform hash per static shadow caster, keyed by its
     /// stable identity. A caster whose transform CHANGED since last frame is
     /// promoted to the dynamic set instead of being left in the static set with a
@@ -8756,6 +8759,7 @@ impl Renderer {
             cloud_map_view: [0.0, 1.0 / 32000.0],
             cloud_shape: cloud_maps::DEFAULT_CLOUD_SHAPE,
             cloud_displacement: [400.0, 1.0 / 5000.0],
+            cloud_tuning: volumetric_clouds::CloudTuning::default(),
             shadow_caster_tf: std::collections::HashSet::new(),
             foliage_wind: std::collections::HashMap::new(),
             foliage_shadow_motion: false,
@@ -9593,6 +9597,14 @@ impl Renderer {
         let reach = if reach_metres.is_finite() { reach_metres.max(0.0) } else { 400.0 };
         let tile = if tile_metres.is_finite() { tile_metres.max(1.0) } else { 5000.0 };
         self.cloud_displacement = [reach, 1.0 / tile];
+    }
+
+    /// The volumetric clouds' shape and lighting constants (see
+    /// `volumetric_clouds::CloudTuning` for each and its default):
+    /// [sigma, erode, erosion gain, shape freq, detail freq, ao, layer
+    /// spread, sun, ambient]. A value that is not finite keeps its default.
+    pub fn set_cloud_tuning(&mut self, values: [f32; 9]) {
+        self.cloud_tuning = volumetric_clouds::CloudTuning::new(values);
     }
 
     pub fn set_cloud_shadows(
@@ -11626,6 +11638,7 @@ impl Renderer {
             shape: [0.0; 4],
             displace: [0.0; 4],
             weather: [0.0; 4],
+            tune: self.cloud_tuning.uniform(),
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -12177,6 +12190,7 @@ impl Renderer {
                 let [lo, hi] = self.cloud_maps.active_band();
                 [lo, hi, self.sky_jitter_ndc[0], self.sky_jitter_ndc[1]]
             },
+            tune: self.cloud_tuning.uniform(),
         };
         self.queue
             .write_buffer(&self.sky_uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

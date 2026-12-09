@@ -634,6 +634,9 @@ pub(super) struct SkyUniforms {
     /// (0 with TAA off), which the sky pass applies to its rays as geometry
     /// gets it from its projection.
     pub(super) weather: [f32; 4],
+    /// The volumetric clouds' shape and lighting tuning
+    /// (`volumetric_clouds::CloudTuning::uniform`).
+    pub(super) tune: [[f32; 4]; 3],
 }
 
 // EN-005 Phase 2 — uniforms for the procedural sky path.

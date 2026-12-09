@@ -416,6 +416,19 @@ pub fn bloom_set_cloud_displacement(reach_metres: f64, tile_metres: f64) -> f64 
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn bloom_set_cloud_tuning(sigma: f64, erode: f64, erosion_gain: f64, shape_freq: f64, detail_freq: f64, ao: f64, layer_spread: f64, sun: f64, ambient: f64) -> f64 {
+    engine().renderer.set_cloud_tuning([sigma as f32, erode as f32, erosion_gain as f32, shape_freq as f32, detail_freq as f32, ao as f32, layer_spread as f32, sun as f32, ambient as f32]);
+    1.0
+}
+
+#[wasm_bindgen]
+pub fn bloom_reset_cloud_history() -> f64 {
+    engine().renderer.reset_cloud_history();
+    1.0
+}
+
+#[wasm_bindgen]
 pub fn bloom_set_auto_exposure_rates(brighter: f64, darker: f64) -> f64 {
     engine().renderer.set_auto_exposure_rates(brighter as f32, darker as f32);
     1.0
