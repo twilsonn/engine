@@ -218,6 +218,20 @@ mod tests {
     }
 
     #[test]
+    fn volumetric_march_reads_the_noise_at_the_step_footprint() {
+        let start = PROCEDURAL_SKY_SHADER_WGSL.find("fn vc_march(").expect("vc_march exists");
+        let len = PROCEDURAL_SKY_SHADER_WGSL[start..].find("\n}\n").expect("vc_march ends");
+        let body = &PROCEDURAL_SKY_SHADER_WGSL[start..start + len];
+        // A texel narrower than the step falls between samples and aliases,
+        // as the shadow pass already accounts for: the march's mip comes
+        // from the wider of the pixel and the step it is taking.
+        assert!(
+            body.contains("let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_coarse, dt_fine, fine)));"),
+            "vc_march picks the noise mip from max(pixel, step)"
+        );
+    }
+
+    #[test]
     fn volumetric_density_is_shaped_by_the_cloud_maps() {
         let start = PROCEDURAL_SKY_SHADER_WGSL.find("fn vc_density(").expect("vc_density exists");
         let len = PROCEDURAL_SKY_SHADER_WGSL[start..].find("\n}\n").expect("vc_density ends");
@@ -1042,10 +1056,12 @@ fn vc_base() -> f32 {
 // the coarse march probes with it, since it reads no detail, so a dilated
 // undetailed probe cannot skip a thin edge that a plain density probe would
 // hit in one pixel and miss in the next (a speckled outline).
-// `footprint` is log2 of the metres the sample stands for (a pixel's width
-// at its distance): each texture is read at the mip level where a texel is
-// that wide, so a distant cloud reads its noise filtered instead of aliased
-// (which the march's per-frame jitter turned into sparkle).
+// `footprint` is log2 of the metres the sample stands for (the wider of a
+// pixel at its distance and the march step): each texture is read at the
+// mip level where a texel is that wide, so a distant cloud reads its noise
+// filtered instead of aliased (which the march's per-frame jitter turned
+// into sparkle). A texel narrower than the step falls between samples just
+// as one narrower than the pixel does.
 fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f32) -> f32 {
     let thick = u.volume.y;
     let h = (p.y - vc_base()) / thick;
@@ -1187,7 +1203,8 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     for (var i = 0; i < VC_MAX_ITER; i = i + 1) {
         if (t >= t1) { break; }
         let p = cam + dir * t;
-        let footprint = log2(max(t, 1.0) * pixel_angle);
+        let dt_fine = clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high));
+        let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_coarse, dt_fine, fine)));
         if (!fine) {
             if (vc_density(p, cover, false, select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high), footprint) > 0.0) {
                 // Back up one probe and walk the cloud finely from there.
@@ -1199,7 +1216,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             }
             continue;
         }
-        let dt = clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high));
+        let dt = dt_fine;
         let d = vc_density(p, cover, true, 0.0, footprint);
         if (d > 0.0) {
             empty_run = 0;
