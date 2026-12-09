@@ -900,6 +900,14 @@ const VC_TAA_CLEAR: f32 = 0.99;
 // Resolved clouds: last frame's while resolving, this frame's in the sky.
 @group(1) @binding(3) var vc_hist: texture_2d<f32>;
 @group(1) @binding(4) var vc_samp: sampler;
+// How many fresh samples each history pixel holds (cloud_resolve_fs): last
+// frame's while resolving.
+@group(1) @binding(5) var vc_conf: texture_2d<f32>;
+
+struct VcResolveOut {
+    @location(0) color: vec4<f32>,
+    @location(1) conf: f32,
+};
 
 const PI: f32 = 3.14159265;
 const GROUND_R: f32 = 6360.0;
@@ -1715,12 +1723,13 @@ fn vc_box_distance(h: vec4<f32>, centre: vec4<f32>, extent: vec4<f32>) -> f32 {
 // flicker. Now a history inside the box, or a little outside it, is kept as
 // is, and only one well outside it (a view that opened up, a cloud that
 // moved) is pulled in, more the further out it lies. The fresh pixel blends
-// its sample in, faster when its history was rejected.
+// its sample in as a running mean over the samples its history holds
+// (vc_conf), down to the settled weight.
 @fragment
-fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
+fn cloud_resolve_fs(in: VsOut) -> VcResolveOut {
     let px = vec2<i32>(in.clip_pos.xy);
     // The converged reference: the march's own pixels, which are the history's.
-    if (u.quality.w > 0.5) { return textureLoad(vc_raw, px, 0); }
+    if (u.quality.w > 0.5) { return VcResolveOut(textureLoad(vc_raw, px, 0), 0.0); }
     let block_px = px / 4;
     let size = vec2<i32>(textureDimensions(vc_raw));
     var m1 = vec4<f32>(0.0);
@@ -1799,7 +1808,7 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
             + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(d.x, -d.y), 0.0)
             + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(-d.x, d.y), 0.0)
             + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(d.x, d.y), 0.0);
-        return seed * 0.25;
+        return VcResolveOut(seed * 0.25, 0.0);
     }
     let hist = vc_sample_history(uv);
     let h = vc_to_clip(hist);
@@ -1818,26 +1827,41 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     // samples' noise through as flicker once TAA no longer hid it
     // (taa_cloud_pixel). Four times as tolerant then.
     let tol = mix(4.0, 1.0, moving);
+    // The fresh samples the history holds here. Each fetch of a moving
+    // history resamples it, so moving caps the count where the moving
+    // weight was; a history far outside the box loses it (below).
+    var n = textureSampleLevel(vc_conf, vc_samp, uv, 0.0).r;
+    n = min(n, mix(1.0 / vc_t.params.z - 1.0, 1.0 / vc_t.params.w - 1.0, moving));
+    let reject = smoothstep(2.25 * tol, 4.5 * tol, m);
+    let kept = mix(hist, clipped, reject);
+    // Only a history far outside (the same reach that takes the fresh
+    // sample whole) loses its count: clipping at the nearer reach happens
+    // along bright rims from the samples' noise alone, and restarting the
+    // count there let single samples through as flicker.
+    let fast = smoothstep(3.0 * tol, 6.0 * tol, m);
+    n = n * (1.0 - fast);
     if (!fresh) {
         // Up to 2.25 tolerances out is the samples' noise: keep the history.
         // From 4.5 out it is something else (a view that opened up): take
         // the clip.
-        return mix(hist, clipped, smoothstep(2.25 * tol, 4.5 * tol, m));
+        return VcResolveOut(kept, n);
     }
-    // The same tolerance for the fresh pixel: where the sunlit rims make
+    // The fresh pixel keeps the same tolerance: where the sunlit rims make
     // the samples noisy, the box centre jumps from frame to frame, and
     // taking the fresh sample whole whenever the history looked a little
     // outside let that noise straight through as flashing blocks.
-    let reject = smoothstep(2.25 * tol, 4.5 * tol, m);
-    let kept = mix(hist, clipped, reject);
     // A still view takes the slow weight, so each edge pixel averages its
     // whole sub-pixel jitter cycle and settles on its partial cover: the
     // faster one leaves about a quarter of the edge's contrast swinging with
     // the last few samples, which showed as a staircase along lit rims. Once
     // the history moves, each fetch resamples it and the slow weight trailed
-    // dark smears behind clouds, so the faster one comes back.
-    let weight = mix(vc_t.params.z, vc_t.params.w, moving);
-    return mix(kept, cur, mix(weight, 1.0, smoothstep(3.0 * tol, 6.0 * tol, m)));
+    // dark smears behind clouds, so the faster one comes back (the cap on
+    // n above). In between the sample is averaged in as one of n + 1: a
+    // history that just stopped moving, or was seeded, converges at the
+    // running mean's pace, not the settled one's.
+    let weight = max(1.0 / (n + 1.0), vc_t.params.z);
+    let count = min(n + 1.0, 1.0 / vc_t.params.z - 1.0);
+    return VcResolveOut(mix(kept, cur, weight), count);
 }
 
 @fragment

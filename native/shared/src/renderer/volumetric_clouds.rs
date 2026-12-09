@@ -42,6 +42,9 @@ use super::Renderer;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Distance to the cloud (m), for reprojection: f32, as it reaches 30 km.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+/// The fresh samples a history pixel holds (`vc_conf`), 0 up to
+/// 1 / BLEND - 1: f16 keeps the fractions the decay leaves.
+const CONFIDENCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// Weight of a fresh sample in a history that agrees with its neighbourhood,
 /// while the view holds still. Each pixel gets one every sixteen frames, so
 /// this averages about eight of them (some 130 frames): one round of the
@@ -172,7 +175,10 @@ struct Targets {
     raw_view: wgpu::TextureView,
     raw_depth_view: wgpu::TextureView,
     history_views: [wgpu::TextureView; 2],
-    /// `bind_groups[i]` binds history `i` as `vc_hist`: the resolve reads
+    /// Each history's sample count, written beside it.
+    confidence_views: [wgpu::TextureView; 2],
+    /// `bind_groups[i]` binds history `i` as `vc_hist` (and its count as
+    /// `vc_conf`): the resolve reads
     /// the one it does not write, the sky the one just written.
     bind_groups: [wgpu::BindGroup; 2],
 }
@@ -304,6 +310,7 @@ impl VolumetricClouds {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                tex(5, true),
             ],
         });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -379,7 +386,7 @@ impl VolumetricClouds {
             "cloud_resolve_pipeline",
             &resolve_layout,
             "cloud_resolve_fs",
-            &[target(COLOR_FORMAT)],
+            &[target(COLOR_FORMAT), target(CONFIDENCE_FORMAT)],
         );
         // Reads only group 0, like the march.
         let shadow_pipeline = pipeline(
@@ -445,7 +452,12 @@ impl VolumetricClouds {
         let raw_view = view(&raw);
         let raw_depth_view = view(&raw_depth);
         let history_views = [view(&history[0]), view(&history[1])];
-        let bind_group = |hist: &wgpu::TextureView| {
+        let confidence = [
+            make("cloud_confidence_0", CONFIDENCE_FORMAT, size),
+            make("cloud_confidence_1", CONFIDENCE_FORMAT, size),
+        ];
+        let confidence_views = [view(&confidence[0]), view(&confidence[1])];
+        let bind_group = |hist: &wgpu::TextureView, conf: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("volumetric_clouds_bg"),
                 layout: &self.bgl,
@@ -470,18 +482,27 @@ impl VolumetricClouds {
                         binding: 4,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(conf),
+                    },
                 ],
             })
         };
-        let bind_groups = [bind_group(&history_views[0]), bind_group(&history_views[1])];
+        let bind_groups = [
+            bind_group(&history_views[0], &confidence_views[0]),
+            bind_group(&history_views[1], &confidence_views[1]),
+        ];
         let [h0, h1] = history;
+        let [c0, c1] = confidence;
         Targets {
             size,
             march_size,
-            _textures: vec![raw, raw_depth, h0, h1],
+            _textures: vec![raw, raw_depth, h0, h1, c0, c1],
             raw_view,
             raw_depth_view,
             history_views,
+            confidence_views,
             bind_groups,
         }
     }
@@ -590,20 +611,21 @@ impl Renderer {
         vc.current = 1 - vc.current;
         let targets = vc.targets.as_ref().expect("cloud targets were just ensured");
 
+        let attachment = |view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+
         profiler.begin("cloud_march");
         {
             let ts = profiler.pass_timestamp_writes("cloud_march");
-            let attachment = |view| {
-                Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })
-            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cloud_march"),
                 color_attachments: &[
@@ -626,15 +648,10 @@ impl Renderer {
             let ts = profiler.pass_timestamp_writes("cloud_resolve");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cloud_resolve"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.history_views[vc.current],
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    attachment(&targets.history_views[vc.current]),
+                    attachment(&targets.confidence_views[vc.current]),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes: ts,
                 occlusion_query_set: None,
@@ -724,7 +741,7 @@ mod tests {
         let resolve = shader_fn("cloud_resolve_fs");
         assert!(resolve.contains("let moving = smoothstep(0.1, 0.5, moved);"));
         assert!(
-            resolve.contains("mix(vc_t.params.z, vc_t.params.w, moving)"),
+            resolve.contains("mix(1.0 / vc_t.params.z - 1.0, 1.0 / vc_t.params.w - 1.0, moving)"),
             "the resolve picks the weight from how far the history moved"
         );
     }
@@ -744,7 +761,7 @@ mod tests {
     fn sky_with_no_history_starts_from_the_filtered_samples() {
         let resolve = shader_fn("cloud_resolve_fs");
         assert_eq!(resolve.matches("textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(").count(), 4);
-        assert!(resolve.contains("return seed * 0.25;"), "not the one noisy sample");
+        assert!(resolve.contains("return VcResolveOut(seed * 0.25, 0.0);"), "not the one noisy sample, and no samples counted");
         assert!(!resolve.contains("!on_screen) {\n        return cur;"));
     }
 
@@ -1013,8 +1030,26 @@ mod tests {
         // filtering the clouds (horizon flicker 0.076 -> 0.098).
         let resolve = shader_fn("cloud_resolve_fs");
         assert!(resolve.contains("let tol = mix(4.0, 1.0, moving);"));
-        assert_eq!(resolve.matches("smoothstep(2.25 * tol, 4.5 * tol, m)").count(), 2, "stale and fresh pixels");
-        assert!(resolve.contains("mix(weight, 1.0, smoothstep(3.0 * tol, 6.0 * tol, m))"));
+        assert!(resolve.contains("let reject = smoothstep(2.25 * tol, 4.5 * tol, m);"), "stale and fresh pixels");
+        assert!(resolve.contains("let fast = smoothstep(3.0 * tol, 6.0 * tol, m);"));
+    }
+
+    #[test]
+    fn a_pixel_blends_by_how_many_fresh_samples_its_history_holds() {
+        // An instantaneous `moved` test dropped back to the slow weight the
+        // frame a turn ended, so the sky it had just uncovered (seeded from a
+        // blur) took some 130 frames to settle. The history now carries its
+        // sample count, and a fresh sample is averaged in as one of n + 1.
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        assert!(src.contains("@group(1) @binding(5) var vc_conf: texture_2d<f32>;"));
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(resolve.contains("-> VcResolveOut"), "writes colour and sample count");
+        assert!(resolve.contains("textureSampleLevel(vc_conf, vc_samp, uv, 0.0).r"));
+        assert!(resolve.contains("max(1.0 / (n + 1.0), vc_t.params.z)"), "a running mean down to the still weight");
+        // Moving caps the count where the old moving weight was.
+        assert!(resolve.contains("min(n, mix(1.0 / vc_t.params.z - 1.0, 1.0 / vc_t.params.w - 1.0, moving))"));
+        // Only a history far outside the box loses its count.
+        assert!(resolve.contains("n = n * (1.0 - fast);"));
     }
 
     #[test]
@@ -1040,7 +1075,7 @@ mod tests {
         assert!(march.contains("if (rays > 0u) {"), "the reference path is taken only when asked");
         let resolve = shader_fn("cloud_resolve_fs");
         assert!(
-            resolve.contains("if (u.quality.w > 0.5) { return textureLoad(vc_raw, px, 0); }"),
+            resolve.contains("if (u.quality.w > 0.5) { return VcResolveOut(textureLoad(vc_raw, px, 0), 0.0); }"),
             "the reference skips the history"
         );
         let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
