@@ -16,9 +16,10 @@ struct Case { cam: vec4<f32>, dir: vec4<f32>, extra: vec4<f32>, p: vec4<f32> };
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = cases[id.x];
-    // cam.w = max distance, dir.w = base, extra.x = top.
+    // cam.w = max distance, dir.w = base, extra.x = top, extra.y = a
+    // distance along the ray for the draw fade.
     let span = vc_shell_span(c.cam.xyz, normalize(c.dir.xyz), c.dir.w, c.extra.x, c.cam.w);
-    outs[id.x] = vec4<f32>(span, vc_shell_height(c.p.xyz, c.cam.xyz), 0.0);
+    outs[id.x] = vec4<f32>(span, vc_shell_height(c.p.xyz, c.cam.xyz), vc_draw_fade(c.extra.y));
 }
 ";
 
@@ -30,6 +31,7 @@ struct Case {
     top: f32,
     max_dist: f32,
     p: [f32; 3],
+    fade_t: f32,
 }
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -46,8 +48,8 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()
 }
 
-/// (entry, end, height of `p`) for each case, or None without a GPU.
-fn run(cases: &[Case]) -> Option<Vec<[f32; 3]>> {
+/// (entry, end, height of `p`, draw fade at `fade_t`) for each case, or None without a GPU.
+fn run(cases: &[Case]) -> Option<Vec<[f32; 4]>> {
     let (device, queue) = device()?;
     let src = format!("{SHELL_WGSL}\n{HARNESS_WGSL}");
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -58,7 +60,7 @@ fn run(cases: &[Case]) -> Option<Vec<[f32; 3]>> {
         .iter()
         .flat_map(|c| {
             [
-                c.cam[0], c.cam[1], c.cam[2], c.max_dist, c.dir[0], c.dir[1], c.dir[2], c.base, c.top, 0.0, 0.0, 0.0,
+                c.cam[0], c.cam[1], c.cam[2], c.max_dist, c.dir[0], c.dir[1], c.dir[2], c.base, c.top, c.fade_t, 0.0, 0.0,
                 c.p[0], c.p[1], c.p[2], 0.0,
             ]
         })
@@ -109,7 +111,7 @@ fn run(cases: &[Case]) -> Option<Vec<[f32; 3]>> {
     read_buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
     let data: Vec<f32> = bytemuck::cast_slice(&read_buf.slice(..).get_mapped_range()).to_vec();
-    Some(data.chunks(4).map(|c| [c[0], c[1], c[2]]).collect())
+    Some(data.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect())
 }
 
 /// How far a ray level at height `from` runs before it is at height `to`.
@@ -119,7 +121,7 @@ fn level_reach(from: f64, to: f64) -> f32 {
 
 fn case(cam: [f32; 3], dir: [f32; 3]) -> Case {
     // The game's band: base 1100 m, top 3100 m.
-    Case { cam, dir, base: 1100.0, top: 3100.0, max_dist: 1e7, p: [0.0, 0.0, 0.0] }
+    Case { cam, dir, base: 1100.0, top: 3100.0, max_dist: 1e7, p: [0.0, 0.0, 0.0], fade_t: 0.0 }
 }
 
 fn near(got: f32, want: f32, tol: f32) -> bool {
@@ -214,4 +216,38 @@ fn distant_cloud_sits_lower_by_the_curvature_and_the_deck_overhead_does_not() {
     let rise = (1e8 / (2.0 * R)) as f32;
     assert!(near(out[0][2], 1100.0 + rise, 0.05), "far: {}", out[0][2]);
     assert!(near(out[1][2], 1100.0, 0.01), "overhead: {}", out[1][2]);
+}
+
+/// A constant of the shell file, read from its source.
+fn shell_const(name: &str) -> f32 {
+    let at = SHELL_WGSL.find(&format!("const {name}: f32 = ")).unwrap_or_else(|| panic!("{name} declared"));
+    let rest = &SHELL_WGSL[at..];
+    let value = &rest[rest.find('=').unwrap() + 1..rest.find(';').unwrap()];
+    value.trim().parse().unwrap()
+}
+
+#[test]
+fn clouds_fade_into_the_haze_by_the_draw_distance_along_the_ray() {
+    // Option A (T5): cloud is drawn to about 15-20 km along the ray, then
+    // the sky's haze takes over smoothly; measured along the ray, so it
+    // holds from inside and above the band too.
+    let cap = shell_const("VC_DRAW_DIST");
+    let width = shell_const("VC_DRAW_FADE");
+    assert!((12_000.0..=25_000.0).contains(&cap) && width > 0.0 && width < cap, "cap {cap}, fade {width}");
+    let at = |t: f32| {
+        let mut c = case([0.0, 2.0, 0.0], [0.0, 1.0, 0.0]);
+        c.fade_t = t;
+        c
+    };
+    let ts = [0.0, cap - width - 1.0, cap - width * 0.75, cap - width * 0.5, cap - width * 0.25, cap, cap + 5000.0];
+    let cases: Vec<Case> = ts.iter().map(|&t| at(t)).collect();
+    let Some(out) = run(&cases) else {
+        eprintln!("skip: no GPU adapter");
+        return;
+    };
+    let f: Vec<f32> = out.iter().map(|o| o[3]).collect();
+    assert_eq!((f[0], f[1]), (1.0, 1.0), "full cloud before the fade: {f:?}");
+    assert!(f[2] < 1.0 && f[2] > f[3] && f[3] > f[4] && f[4] > 0.0, "a smooth fall: {f:?}");
+    // Within rounding: the GPU's smoothstep divides through a reciprocal.
+    assert!(f[5] < 1e-6 && f[6] < 1e-6, "none past the cap: {f:?}");
 }

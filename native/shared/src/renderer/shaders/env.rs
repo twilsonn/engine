@@ -1052,13 +1052,10 @@ fn vc_high_quality() -> bool {
 // probed this far up.
 const VC_AO_PROBE: f32 = 150.0;
 const VC_AO: f32 = 0.4;
-const VC_MAX_DIST: f32 = 60000.0;  // nothing is marched beyond this
-// Steps at least this many metres per metre of distance. The shell's rays
-// near the horizon cross tens of km of band (a flat slab's were cut at
-// 4 km); at the near steps' lengths they doubled the march's cost, while a
-// pixel there is already tens of metres wide.
-const VC_COARSE_GROW: f32 = 0.005; // a probe every 250 m at 50 km
-const VC_FINE_GROW: f32 = 0.002;   // a fine step every 100 m at 50 km
+// Probes at least this many metres apart per metre of distance: the shell's
+// rays near the horizon cross the band for up to VC_DRAW_DIST (a flat slab's
+// were cut at 4 km), where a pixel is already metres wide.
+const VC_COARSE_GROW: f32 = 0.005; // a probe every 75 m at 15 km
 // A still view keeps a history this many times further outside the box than
 // a moving one (cloud_resolve_fs).
 const VC_TOL_STILL: f32 = 4.0;
@@ -1368,9 +1365,9 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     let base = vc_base() + thick * u.weather.x;
     let top = vc_base() + thick * u.weather.y;
     if (top <= base) { return res; }
-    // The shell bounds every ray, the level ones too (cloud_shell.wgsl):
-    // no stretch of it is cut short.
-    let span = vc_shell_span(cam, dir, base, top, VC_MAX_DIST);
+    // The shell bounds every ray, the level ones too (cloud_shell.wgsl),
+    // and cloud is drawn only to VC_DRAW_DIST along it, fading out before.
+    let span = vc_shell_span(cam, dir, base, top, VC_DRAW_DIST);
     res.entry = span.x;
     let t0 = span.x;
     let t1 = span.y;
@@ -1391,8 +1388,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     for (var i = 0; i < VC_MAX_ITER; i = i + 1) {
         if (t >= t1) { break; }
         let p = cam + dir * t;
-        let dt_fine = max(clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high)),
-            t * VC_FINE_GROW);
+        let dt_fine = clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high));
         let dt_probe = max(dt_coarse, t * VC_COARSE_GROW);
         let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_probe, dt_fine, fine)));
         if (!fine) {
@@ -1409,7 +1405,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
         let dt = dt_fine;
         // The edge filtered over the pixel, not the step: the jitter and the
         // history already spread the step's samples along the ray.
-        let d = vc_density(p, cover, true, 0.0, footprint, max(t, 1.0) * pixel_angle);
+        let d = vc_density(p, cover, true, 0.0, footprint, max(t, 1.0) * pixel_angle) * vc_draw_fade(t);
         if (d > 0.0) {
             empty_run = 0;
             // Optical depth toward the sun: the cloud's own shadow.
@@ -1737,7 +1733,7 @@ fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, still_jitter: f
         // Where a level ray meets the base, near enough (the shell's horizon).
         let horizon = sqrt(2.0 * VC_PLANET_R * (base - cam.y));
         fill_depth = min(vc.entry, horizon);
-        fill = smoothstep(VC_MAX_DIST * 0.4, VC_MAX_DIST, fill_depth);
+        fill = 1.0 - vc_draw_fade(fill_depth);
     }
     let keep = 1.0 - fill;
     let color = keep * vc.scattered + fill * closed * terms.shade;

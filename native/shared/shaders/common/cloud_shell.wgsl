@@ -78,3 +78,23 @@ fn vc_shell_span(cam: vec3<f32>, dir: vec3<f32>, base: f32, top: f32, max_dist: 
     if (hits_ground) { t1 = min(t1, ground.x); }
     return vec2<f32>(t0, min(t1, max_dist));
 }
+
+// How far along a ray cloud is drawn (Option A of T5): past it the air's
+// haze, which the sky-view LUT already holds, takes over, faded in over the
+// last VC_DRAW_FADE metres so no edge shows. Drawn to the shell's horizon
+// (tens of km), the thin far cloud there was sub-pixel with bright sunlit
+// rims, which the 1-in-8 checkerboard rays could not hold still (horizon
+// flicker 0.12 vs 0.04), and grazing rays across tens of km of band cost
+// +10-20%. Measured (results/T5.md): a 15 km cap faded over its last 5 km
+// keeps the horizon at 0.033; 18 km gave 0.043, 20 km 0.047, so longer
+// reaches only return as the cloud history gets steadier far away. Along
+// the ray, not by height, so a camera inside or above the band (a plane)
+// fades distant cloud alike.
+const VC_DRAW_DIST: f32 = 15000.0;
+const VC_DRAW_FADE: f32 = 5000.0;
+
+// 1 where a ray's cloud is drawn in full, falling smoothly to 0 at the draw
+// distance: it scales the cloud's extinction at distance `t` along the ray.
+fn vc_draw_fade(t: f32) -> f32 {
+    return 1.0 - smoothstep(VC_DRAW_DIST - VC_DRAW_FADE, VC_DRAW_DIST, t);
+}

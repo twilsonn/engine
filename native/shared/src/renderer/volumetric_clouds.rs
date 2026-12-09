@@ -1296,6 +1296,18 @@ mod tests {
     }
 
     #[test]
+    fn the_march_stops_at_the_draw_distance_along_the_ray_and_fades_into_it() {
+        // Option A (T5; cloud_shell_tests.rs checks the fade itself): the
+        // march ends at VC_DRAW_DIST along the ray, wherever the camera is,
+        // and its extinction fades out before it. The overcast fill past the
+        // drawn range ramps over the same distances.
+        let march = shader_fn("vc_march");
+        assert!(march.contains("vc_shell_span(cam, dir, base, top, VC_DRAW_DIST)"));
+        assert!(march.contains("vc_draw_fade(t)"));
+        assert!(shader_fn("vc_march_ray").contains("1.0 - vc_draw_fade(fill_depth)"));
+    }
+
+    #[test]
     fn far_clouds_take_the_skys_aerial_perspective_not_a_fade() {
         // Hillaire 2016 sec 5.9.1: at the clouds' mean distance, from the
         // sky's own LUTs; the gaussian VC_FADE and the horizon fade are gone.
