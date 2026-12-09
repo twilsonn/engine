@@ -1705,10 +1705,10 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     // jitter differs from its neighbours' and averages out, so it is left
     // out here.)
     var cur = textureLoad(vc_raw, block_px, 0);
+    let hist_size = vec2<f32>(size * 4);
+    let here = vc_ndc_to_uv(in.ndc) + (vec2<f32>(1.5) - vec2<f32>(offset)) / hist_size;
     if (!fresh) {
-        let hist_size = vec2<f32>(size * 4);
-        let shift = (vec2<f32>(1.5) - vec2<f32>(offset)) / hist_size;
-        cur = textureSampleLevel(vc_raw, vc_samp, vc_ndc_to_uv(in.ndc) + shift, 0.0);
+        cur = textureSampleLevel(vc_raw, vc_samp, here, 0.0);
     }
     let dir = normalize(u.forward.xyz + in.ndc.x * u.right.xyz + in.ndc.y * u.up.xyz);
     let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
@@ -1722,8 +1722,22 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     let prev_ndc = vec2<f32>(dot(v, pr) / (dot(pr, pr) * z), dot(v, pu) / (dot(pu, pu) * z));
     let uv = vc_ndc_to_uv(prev_ndc);
     let on_screen = z > 0.0 && all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    // No history here: sky that came into view as the camera turned. It
+    // starts from the filtered samples, not from `cur`: one interpolated
+    // march sample is noise, and with one pixel in sixteen refreshed a frame
+    // and histories inside the noise box kept, that noise stayed. A turn
+    // after a still view then left the settled area smooth and lighter
+    // beside a speckled, darker band of newly seen sky.
     if (vc_t.params.y < 0.5 || !on_screen) {
-        return cur;
+        // Four bilinear taps 3/4 of a march texel apart diagonally: a smooth
+        // blur over about 3x3 samples, continuous from pixel to pixel (a
+        // per-block average left the new sky in 4x4 squares).
+        let d = vec2<f32>(0.75) / vec2<f32>(size);
+        let seed = textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(-d.x, -d.y), 0.0)
+            + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(d.x, -d.y), 0.0)
+            + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(-d.x, d.y), 0.0)
+            + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(d.x, d.y), 0.0);
+        return seed * 0.25;
     }
     let hist = vc_sample_history(uv);
     let h = vc_to_clip(hist);

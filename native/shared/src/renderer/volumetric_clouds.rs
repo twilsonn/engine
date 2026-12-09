@@ -641,6 +641,14 @@ mod tests {
     }
 
     #[test]
+    fn sky_with_no_history_starts_from_the_filtered_samples() {
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert_eq!(resolve.matches("textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(").count(), 4);
+        assert!(resolve.contains("return seed * 0.25;"), "not the one noisy sample");
+        assert!(!resolve.contains("!on_screen) {\n        return cur;"));
+    }
+
+    #[test]
     fn the_sky_is_jittered_and_writes_its_own_motion() {
         let sky = shader_fn("sky_fs");
         assert!(sky.contains("let ndc = in.ndc + u.weather.zw;"), "the sky takes the TAA jitter");
