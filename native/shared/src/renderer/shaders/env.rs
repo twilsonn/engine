@@ -830,7 +830,9 @@ struct SkyUniforms {
     quality:  vec4<f32>,  // x = volumetric quality: 1 high (detail in the cloud's own
                           //     shadow, crease shading), 0 low;
                           // y = cloud map debug view (0 off, 1 coverage, 2 height LUT,
-                          //     3 displacement); z = coverage-map tiles per metre; w unused
+                          //     3 displacement); z = coverage-map tiles per metre;
+                          // w = rays per pixel of the converged reference, 0 off
+                          //     (volumetric_clouds::reference_rays)
     shape:    vec4<f32>,  // RDR2's g_CloudShape: the coverage thresholds where layer 1
                           // starts (x) and is full (y), and layer 2's (z, w)
     displace: vec4<f32>,  // x = displacement reach (m), y = displacement-map tiles per
@@ -1491,23 +1493,63 @@ struct CloudMarchOut {
     @location(1) depth: f32,
 };
 
+// The most rays a reference pixel takes (volumetric_clouds::MAX_REFERENCE_RAYS).
+const VC_MAX_REFERENCE_RAYS: u32 = 64u;
+
 // Before the scene pass: march the volume for one history pixel of each 4x4
 // block (this target is a quarter of the history's size), the one
-// `vc_block_offset` picks this frame.
+// `vc_block_offset` picks this frame. For the converged reference
+// (u.quality.w rays) the target is the history's size and every pixel takes
+// that many rays spread over it, averaged: no history, nothing left to
+// converge, so the normal march can be measured against it.
 @fragment
 fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
+    let sun_dir = normalize(sun_u.sun.xyz);
+    let bn = textureLoad(cloud_blue_noise_tex, vec2<u32>(in.clip_pos.xy) % vec2<u32>(VC_BLUE_NOISE_SIZE), 0).r;
+    // One pixel here in NDC (y falls as the row rises, so dpdy is negative,
+    // as a step down the rows should be).
+    let pixel_ndc = vec2<f32>(dpdx(in.ndc.x), dpdy(in.ndc.y));
+    let rays = u32(u.quality.w);
+    if (rays > 0u) {
+        // `right` is scaled by tan(fovx/2), so NDC times its length is the
+        // angle: a whole pixel, as each ray covers one.
+        let pixel_angle = abs(pixel_ndc.x) * length(u.right.xyz);
+        var color = vec4<f32>(0.0);
+        var depth = 0.0;
+        var hits = 0.0;
+        let n = min(rays, VC_MAX_REFERENCE_RAYS);
+        for (var i = 0u; i < n; i = i + 1u) {
+            // Halton (2, 3) over the pixel, and the step offsets spread
+            // evenly over 0..1 from the pixel's blue noise.
+            var h = vec2<f32>(0.0);
+            var f = vec2<f32>(0.5, 1.0 / 3.0);
+            var k = vec2<u32>(i + 1u, i + 1u);
+            for (var d = 0; d < 7; d = d + 1) {
+                h = h + f * vec2<f32>(k % vec2<u32>(2u, 3u));
+                k = k / vec2<u32>(2u, 3u);
+                f = f / vec2<f32>(2.0, 3.0);
+            }
+            let ndc = in.ndc + (h - 0.5) * pixel_ndc;
+            let dir = normalize(u.forward.xyz + ndc.x * u.right.xyz + ndc.y * u.up.xyz);
+            let ray = vc_march_ray(dir, sun_dir, fract(bn + f32(i) * 0.618034), pixel_angle);
+            color = color + ray.color;
+            if (ray.depth > 0.0) {
+                depth = depth + ray.depth;
+                hits = hits + 1.0;
+            }
+        }
+        var out: CloudMarchOut;
+        out.color = color / f32(n);
+        out.depth = select(0.0, depth / max(hits, 1.0), hits > 0.0);
+        return out;
+    }
     // This pixel's centre sits in the middle of its sixteen history pixels;
     // move to the centre of the chosen one. A history pixel is a quarter of
-    // one here, and the derivatives give one here in NDC (y falls as the
-    // row rises, so dpdy is negative, as a step down the rows should be).
+    // one here.
     let start = u32(vc_pixel_noise(vec2<u32>(in.clip_pos.xy) + vec2<u32>(7919u, 104729u)) * 8.0);
     let o = vec2<f32>(vc_block_offset(u.intensity.w)) - 1.5 + vc_subpixel_jitter(u.intensity.w, start);
-    let ndc = in.ndc + o * vec2<f32>(dpdx(in.ndc.x), dpdy(in.ndc.y)) * 0.25;
+    let ndc = in.ndc + o * pixel_ndc * 0.25;
     let dir = normalize(u.forward.xyz + ndc.x * u.right.xyz + ndc.y * u.up.xyz);
-    let sun_dir = normalize(sun_u.sun.xyz);
-    let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
-    let cover = u.intensity.z;
-    let terms = cloud_terms(sun_dir);
     // A per-pixel start offset that turns the step banding into grain, which
     // the resolve then averages away over frames. Blue noise (RDR2 slide
     // 51): white noise from an integer hash let neighbouring pixels draw
@@ -1518,15 +1560,22 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
     // coordinates that it barely changed down a column, striping the
     // clouds. A golden-ratio step per frame gives each pixel a different,
     // evenly spread offset every frame.
-    let bn = textureLoad(cloud_blue_noise_tex, vec2<u32>(in.clip_pos.xy) % vec2<u32>(VC_BLUE_NOISE_SIZE), 0).r;
     let jitter = fract(bn + u.intensity.w * 0.618034);
-    // A cumulus' shaded side and belly are lit by the blue sky dome: bluer
-    // than the flat deck's grey (reference photos put blue/red near 1.2).
-    let ambient = terms.shade * vec3<f32>(0.9, 0.97, 1.12);
     // A history pixel (the march fills each over frames) is a quarter of
     // one here; `right` is scaled by tan(fovx/2), so NDC times its length is the
     // angle.
-    let pixel_angle = abs(dpdx(in.ndc.x)) * 0.25 * length(u.right.xyz);
+    let pixel_angle = abs(pixel_ndc.x) * 0.25 * length(u.right.xyz);
+    return vc_march_ray(dir, sun_dir, jitter, pixel_angle);
+}
+
+// One ray of the march toward `dir`, the far fade and haze folded in.
+fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, pixel_angle: f32) -> CloudMarchOut {
+    let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
+    let cover = u.intensity.z;
+    let terms = cloud_terms(sun_dir);
+    // A cumulus' shaded side and belly are lit by the blue sky dome: bluer
+    // than the flat deck's grey (reference photos put blue/red near 1.2).
+    let ambient = terms.shade * vec3<f32>(0.9, 0.97, 1.12);
     let vc = vc_march(cam, dir, sun_dir, cover, terms.sun_col * terms.daylight * VC_SUN, ambient, jitter,
         pixel_angle);
     // Far cloud fades into what lies beyond it: the sky under fair weather,
@@ -1663,6 +1712,8 @@ fn vc_box_distance(h: vec4<f32>, centre: vec4<f32>, extent: vec4<f32>) -> f32 {
 @fragment
 fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.clip_pos.xy);
+    // The converged reference: the march's own pixels, which are the history's.
+    if (u.quality.w > 0.5) { return textureLoad(vc_raw, px, 0); }
     let block_px = px / 4;
     let size = vec2<i32>(textureDimensions(vc_raw));
     var m1 = vec4<f32>(0.0);

@@ -2649,6 +2649,20 @@
           "returns": "f64"
         },
         {
+          "name": "bloom_set_volumetric_cloud_reference",
+          "params": [
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
+          "name": "bloom_set_cloud_time",
+          "params": [
+            "f64"
+          ],
+          "returns": "f64"
+        },
+        {
           "name": "bloom_set_cloud_shape",
           "params": [
             "f64",

@@ -1532,6 +1532,12 @@ pub struct Renderer {
     volumetric_clouds: [f32; 4],
     /// Its quality, as `SkyUniforms::quality`. High by default.
     volumetric_cloud_quality: [f32; 4],
+    /// Rays per pixel of the converged cloud reference
+    /// (`set_volumetric_cloud_reference`); 0 is the normal march.
+    volumetric_cloud_reference: f32,
+    /// A fixed time for the clouds' drift (`set_cloud_time`); None follows
+    /// the renderer's clock.
+    cloud_time_fixed: Option<f32>,
     /// The 3D noise the volumetric layer is shaped by, bound to the
     /// procedural sky. Baked once at startup.
     cloud_noise: cloud_noise::CloudNoise,
@@ -8738,6 +8744,8 @@ impl Renderer {
             weather_params: [-1.0, 0.0, 0.0, 0.0],
             volumetric_clouds: [0.0, 600.0, 1.0, 1.0],
             volumetric_cloud_quality: volumetric_clouds::quality_uniform(1.0),
+            volumetric_cloud_reference: 0.0,
+            cloud_time_fixed: None,
             cloud_noise,
             cloud_maps,
             cloud_shadow_map,
@@ -9490,6 +9498,23 @@ impl Renderer {
     /// probes for cloud in fewer steps, for a cheaper march.
     pub fn set_volumetric_cloud_quality(&mut self, level: f32) {
         self.volumetric_cloud_quality = volumetric_clouds::quality_uniform(level);
+    }
+
+    /// Draw the volumetric clouds as a converged reference, to measure the
+    /// normal march against: every pixel marched with `rays` jittered rays
+    /// (whole, up to `MAX_REFERENCE_RAYS`), averaged, no history. 0 (the
+    /// default) is the normal march. Costs `rays` x 16 the march: a
+    /// measuring tool, not a quality setting.
+    pub fn set_volumetric_cloud_reference(&mut self, rays: f32) {
+        self.volumetric_cloud_reference = volumetric_clouds::reference_rays(rays);
+    }
+
+    /// Hold the time the clouds drift by (and everything else reading
+    /// `wind.w`: the ground's cloud shadow, foliage sway) at `seconds`, so a
+    /// capture's clouds depend on what the caller sets, not on the wall
+    /// clock. Negative gives it back to the clock.
+    pub fn set_cloud_time(&mut self, seconds: f32) {
+        self.cloud_time_fixed = volumetric_clouds::fixed_cloud_time(seconds);
     }
 
     /// Upload a cloud map from a baked `.raw`: `format` 1 = rg16unorm
@@ -12135,7 +12160,7 @@ impl Renderer {
                 self.volumetric_cloud_quality[0],
                 self.cloud_map_view[0],
                 self.cloud_map_view[1],
-                0.0,
+                self.volumetric_cloud_reference,
             ],
             shape: self.cloud_shape,
             displace: [

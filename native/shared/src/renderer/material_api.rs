@@ -591,7 +591,8 @@ impl Renderer {
 
     /// Synchronize material PerFrame and PerView uniforms.
     pub fn material_system_begin_frame(&mut self, time_seconds: f32, delta_time: f32) {
-        self.lighting_uniforms.wind = [self.wind[0], self.wind[1], self.wind[2], time_seconds];
+        let cloud_time = super::volumetric_clouds::cloud_time(self.cloud_time_fixed, time_seconds);
+        self.lighting_uniforms.wind = [self.wind[0], self.wind[1], self.wind[2], cloud_time];
         self.lighting_uniforms.cloud = self.cloud_params;
         self.place_cloud_shadow_map();
         self.lighting_uniforms.weather = self.weather_params;

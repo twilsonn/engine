@@ -122,6 +122,8 @@ declare function bloom_set_cloud_maps(coverage: number, heightLut: number, displ
 declare function bloom_set_cloud_weather_mix(w0: number, w1: number, w2: number, w3: number): number;
 declare function bloom_set_cloud_map_scale(tileMetres: number): number;
 declare function bloom_set_volumetric_cloud_debug(mode: number): number;
+declare function bloom_set_volumetric_cloud_reference(rays: number): number;
+declare function bloom_set_cloud_time(seconds: number): number;
 declare function bloom_set_cloud_shape(layer1Start: number, layer1Full: number, layer2Start: number, layer2Full: number): number;
 declare function bloom_set_cloud_displacement(reachMetres: number, tileMetres: number): number;
 declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
@@ -1187,6 +1189,25 @@ export function setCloudMapScale(tileMetres: number): boolean {
  */
 export function setVolumetricCloudDebug(mode: number): boolean {
   return bloom_set_volumetric_cloud_debug(mode) !== 0;
+}
+
+/**
+ * Measuring tool: draw the volumetric clouds as a converged reference, every
+ * pixel marched with `rays` jittered rays (whole, up to 64) and averaged, no
+ * history. 0 (the default) is the normal march. Costs `rays` x 16 the
+ * march, so it is for captures, not a quality setting.
+ */
+export function setVolumetricCloudReference(rays: number): boolean {
+  return bloom_set_volumetric_cloud_reference(rays) !== 0;
+}
+
+/**
+ * Hold the time the clouds drift by at `seconds` (it also drives the ground's
+ * cloud shadow and foliage sway), so captures of the drifting clouds are
+ * repeatable. Negative gives it back to the engine's clock (the default).
+ */
+export function setCloudTime(seconds: number): boolean {
+  return bloom_set_cloud_time(seconds) !== 0;
 }
 
 /**

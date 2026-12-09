@@ -115,6 +115,8 @@ const RENDERER_STATUS_FUNCTIONS = new Set([
   'bloom_set_cloud_weather_mix',
   'bloom_set_cloud_map_scale',
   'bloom_set_volumetric_cloud_debug',
+  'bloom_set_volumetric_cloud_reference',
+  'bloom_set_cloud_time',
   'bloom_set_cloud_shape',
   'bloom_set_cloud_displacement',
   'bloom_set_auto_exposure_range',

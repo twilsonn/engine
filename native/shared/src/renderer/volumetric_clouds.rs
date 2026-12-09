@@ -159,8 +159,11 @@ pub(super) fn shadow_map_origin(cam: [f32; 3], sun: [f32; 3], base_y: f32) -> [f
 }
 
 struct Targets {
-    /// The history's size; the march target is half of it.
+    /// The history's size.
     size: (u32, u32),
+    /// The march target's: a quarter of the history's a side, or all of it
+    /// for the reference ([`march_size`]).
+    march_size: (u32, u32),
     /// Kept alive for their views.
     _textures: Vec<wgpu::Texture>,
     raw_view: wgpu::TextureView,
@@ -200,6 +203,42 @@ pub(super) fn quality_uniform(level: f32) -> [f32; 4] {
 /// the same screen as the history.
 pub(super) fn history_size(w: u32, h: u32) -> (u32, u32) {
     (w.div_ceil(4).max(1) * 4, h.div_ceil(4).max(1) * 4)
+}
+
+/// The most rays a reference pixel may take (`VC_MAX_REFERENCE_RAYS` in
+/// the shader): at 64 a 1280x720 reference frame takes about a second.
+pub(super) const MAX_REFERENCE_RAYS: u32 = 64;
+
+/// The march target's size for a history of `size`: a quarter a side (one
+/// pixel of each 4x4 block a frame), or the whole history when the
+/// reference marches every pixel (`reference_rays` > 0).
+pub(super) fn march_size(size: (u32, u32), reference_rays: f32) -> (u32, u32) {
+    if reference_rays > 0.0 {
+        size
+    } else {
+        ((size.0 / 4).max(1), (size.1 / 4).max(1))
+    }
+}
+
+/// `SkyUniforms::quality.w` for a requested reference ray count: whole,
+/// 0 (off) up to [`MAX_REFERENCE_RAYS`]. Not a number is off.
+pub(super) fn reference_rays(rays: f32) -> f32 {
+    if rays.is_nan() {
+        return 0.0;
+    }
+    rays.round().clamp(0.0, MAX_REFERENCE_RAYS as f32)
+}
+
+/// A fixed cloud time from a setter's argument: seconds from 0 up; anything
+/// else (negative, not a number) gives the clock back.
+pub(super) fn fixed_cloud_time(seconds: f32) -> Option<f32> {
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+}
+
+/// The time the clouds drift by (`wind.w`): the fixed one if set, else
+/// the renderer's clock.
+pub(super) fn cloud_time(fixed: Option<f32>, clock: f32) -> f32 {
+    fixed.unwrap_or(clock)
 }
 
 impl VolumetricClouds {
@@ -340,9 +379,10 @@ impl VolumetricClouds {
         }
     }
 
-    /// (Re)create the targets at `size`. A new size drops the history.
-    fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if self.targets.as_ref().is_some_and(|t| t.size == size) {
+    /// (Re)create the targets: the histories at `size`, the march's at
+    /// `march_size`. A new size drops the history.
+    fn ensure_targets(&mut self, device: &wgpu::Device, size: (u32, u32), march_size: (u32, u32)) {
+        if self.targets.as_ref().is_some_and(|t| t.size == size && t.march_size == march_size) {
             return;
         }
         let make = |label: &'static str, format, (width, height): (u32, u32)| {
@@ -362,7 +402,6 @@ impl VolumetricClouds {
                 view_formats: &[],
             })
         };
-        let march_size = ((size.0 / 4).max(1), (size.1 / 4).max(1));
         let raw = make("cloud_march_color", COLOR_FORMAT, march_size);
         let raw_depth = make("cloud_march_depth", DEPTH_FORMAT, march_size);
         let history = [
@@ -405,6 +444,7 @@ impl VolumetricClouds {
         let [h0, h1] = history;
         self.targets = Some(Targets {
             size,
+            march_size,
             _textures: vec![raw, raw_depth, h0, h1],
             raw_view,
             raw_depth_view,
@@ -459,8 +499,9 @@ impl Renderer {
         let on = self.volumetric_clouds[0] > 0.5;
         let (pw, ph) = self.pipeline_size();
         let size = if on { history_size(pw, ph) } else { (1, 1) };
+        let reference = self.volumetric_cloud_reference;
         let device = self.device.clone();
-        self.volumetric.ensure_targets(&device, size);
+        self.volumetric.ensure_targets(&device, size, march_size(size, reference));
         if !on {
             self.volumetric.history_valid = false;
             return;
@@ -580,7 +621,9 @@ impl Renderer {
         profiler.end("cloud_shadow");
 
         vc.prev_basis = basis;
-        vc.history_valid = true;
+        // The reference writes no history worth keeping: leaving it starts
+        // the normal march afresh.
+        vc.history_valid = reference <= 0.0;
     }
 }
 
@@ -760,7 +803,7 @@ mod tests {
     fn distant_clouds_fade_on_a_gaussian() {
         // exp(-d / 16 km) left clouds 10 km out at half strength, where the
         // march's noise shows most; the gaussian keeps near ones crisp.
-        assert!(shader_fn("cloud_march_fs").contains("exp(-fade * fade)"));
+        assert!(shader_fn("vc_march_ray").contains("exp(-fade * fade)"));
     }
 
     // CPU copies of the shader's vc_to_clip, vc_from_clip and clip, to check
@@ -837,5 +880,45 @@ mod tests {
             ty.inner.size(module.to_ctx()) as usize,
             std::mem::size_of::<CloudTemporalUniforms>()
         );
+    }
+
+    #[test]
+    fn the_reference_marches_every_pixel_of_the_history() {
+        assert_eq!(march_size((1280, 720), 0.0), (320, 180));
+        assert_eq!(march_size((1280, 720), 16.0), (1280, 720));
+        assert_eq!(march_size((4, 4), 0.0), (1, 1));
+    }
+
+    #[test]
+    fn reference_rays_are_a_whole_count_from_zero_to_the_cap() {
+        assert_eq!(reference_rays(0.0), 0.0);
+        assert_eq!(reference_rays(16.4), 16.0);
+        assert_eq!(reference_rays(-3.0), 0.0);
+        assert_eq!(reference_rays(f32::NAN), 0.0);
+        assert_eq!(reference_rays(1.0e6), MAX_REFERENCE_RAYS as f32);
+    }
+
+    #[test]
+    fn the_reference_shows_its_own_rays_without_history() {
+        let march = shader_fn("cloud_march_fs");
+        assert!(march.contains("let rays = u32(u.quality.w);"), "the ray count comes from the uniforms");
+        assert!(march.contains("if (rays > 0u) {"), "the reference path is taken only when asked");
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(
+            resolve.contains("if (u.quality.w > 0.5) { return textureLoad(vc_raw, px, 0); }"),
+            "the reference skips the history"
+        );
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        assert!(src.contains(&format!("const VC_MAX_REFERENCE_RAYS: u32 = {}u;", MAX_REFERENCE_RAYS)));
+    }
+
+    #[test]
+    fn a_fixed_cloud_time_replaces_the_clock_until_cleared() {
+        assert_eq!(fixed_cloud_time(4.0), Some(4.0));
+        assert_eq!(fixed_cloud_time(0.0), Some(0.0));
+        assert_eq!(fixed_cloud_time(-1.0), None);
+        assert_eq!(fixed_cloud_time(f32::NAN), None);
+        assert_eq!(cloud_time(Some(4.0), 99.0), 4.0);
+        assert_eq!(cloud_time(None, 99.0), 99.0);
     }
 }

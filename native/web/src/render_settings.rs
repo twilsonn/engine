@@ -392,6 +392,18 @@ pub fn bloom_set_volumetric_cloud_debug(mode: f64) -> f64 {
 }
 
 #[wasm_bindgen]
+pub fn bloom_set_volumetric_cloud_reference(rays: f64) -> f64 {
+    engine().renderer.set_volumetric_cloud_reference(rays as f32);
+    1.0
+}
+
+#[wasm_bindgen]
+pub fn bloom_set_cloud_time(seconds: f64) -> f64 {
+    engine().renderer.set_cloud_time(seconds as f32);
+    1.0
+}
+
+#[wasm_bindgen]
 pub fn bloom_set_cloud_shape(layer1_start: f64, layer1_full: f64, layer2_start: f64, layer2_full: f64) -> f64 {
     engine().renderer.set_cloud_shape(layer1_start as f32, layer1_full as f32, layer2_start as f32, layer2_full as f32);
     1.0

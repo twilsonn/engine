@@ -852,6 +852,27 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_volumetric_cloud_reference  [source: art-direction]
+        // Measuring tool: draw the volumetric clouds as a converged reference,
+        // every pixel marched with `rays` jittered rays and no history; 0 (the
+        // default) is the normal march.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_volumetric_cloud_reference(rays: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_volumetric_cloud_reference", move || {
+                engine().renderer.set_volumetric_cloud_reference(rays as f32);
+            })
+        }
+
+        // bloom_set_cloud_time  [source: art-direction]
+        // Hold the time the clouds drift by at `seconds` (repeatable
+        // captures); negative gives it back to the clock.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_time(seconds: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_cloud_time", move || {
+                engine().renderer.set_cloud_time(seconds as f32);
+            })
+        }
+
         // bloom_set_cloud_maps  [source: art-direction]
         // Bind loaded cloud maps (coverage, height LUT, displacement) to the
         // sky; 0 for one binds its placeholder. 0 back, logged, when a handle
