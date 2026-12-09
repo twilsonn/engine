@@ -493,6 +493,7 @@ pub(super) fn procedural_sky_bind_group(
             view(9, b.maps.view(COVERAGE)),
             view(10, b.maps.view(HEIGHT_LUT)),
             view(11, b.maps.view(DISPLACEMENT)),
+            view(12, &b.noise.blue_noise_view),
         ],
     })
 }

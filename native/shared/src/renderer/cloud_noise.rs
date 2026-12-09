@@ -22,10 +22,14 @@
 //! from the pixel's footprint (`vc_density` in shaders/env.rs).
 //! Baked on the CPU, split over threads, because the result is testable here
 //! and it costs a few tens of milliseconds once at startup.
+//!
+//! Also a 64² blue-noise tile (R8, no mips) for the march's per-pixel ray
+//! offset; see `blue_noise`.
 
 pub(super) const SHAPE_SIZE: u32 = 128;
 pub(super) const DETAIL_SIZE: u32 = 64;
 pub(super) const WARP_SIZE: u32 = 64;
+pub(super) const BLUE_NOISE_SIZE: u32 = 64;
 
 /// A 32-bit integer hash (PCG output permutation) of three lattice
 /// coordinates: the noise is a pure function of position.
@@ -236,15 +240,139 @@ pub(super) fn mip_chain(level0: Vec<u8>, size: u32) -> Vec<Vec<u8>> {
     levels
 }
 
+/// A `size`² tile of blue noise, one byte a pixel, that wraps on both axes:
+/// each value 0..255 equally often, and neighbouring pixels far apart in
+/// value. The march offsets each ray's first step by it (`cloud_march_fs`).
+/// With white noise, neighbouring pixels can draw similar offsets by chance,
+/// so the history's 3x3 neighbourhood sometimes averages to a visible
+/// clump; blue noise spreads every neighbourhood evenly over 0..1.
+///
+/// Void-and-cluster (Ulichney 1993), simplified: a Gaussian energy
+/// (sigma 1.5) on a torus, a sparse seed relaxed by moving its tightest
+/// cluster into its largest void until stable, then ranked by removing the
+/// tightest cluster (down from the seed's count) and filling the largest
+/// void (up from it). The O(n²) energy updates cost about 30 ms at 64²,
+/// once at startup.
+pub(super) fn blue_noise(size: u32) -> Vec<u8> {
+    let n = size as usize;
+    let count = n * n;
+    // The energy one pixel adds at every offset, wrapped.
+    let sigma = 1.5f64;
+    let mut kernel = vec![0.0f64; count];
+    for dy in 0..n {
+        for dx in 0..n {
+            let wx = dx.min(n - dx) as f64;
+            let wy = dy.min(n - dy) as f64;
+            kernel[dy * n + dx] = (-(wx * wx + wy * wy) / (2.0 * sigma * sigma)).exp();
+        }
+    }
+    let mut energy = vec![0.0f64; count];
+    let mut on = vec![false; count];
+    let toggle = |energy: &mut [f64], on: &mut [bool], p: usize, set: bool| {
+        on[p] = set;
+        let sign = if set { 1.0 } else { -1.0 };
+        let (px, py) = (p % n, p / n);
+        for qy in 0..n {
+            let ky = ((qy + n - py) % n) * n;
+            let row = qy * n;
+            for qx in 0..n {
+                energy[row + qx] += sign * kernel[ky + (qx + n - px) % n];
+            }
+        }
+    };
+    // Ties go to the lowest index, so the result is a pure function of `size`.
+    let tightest = |energy: &[f64], on: &[bool]| {
+        let mut best = usize::MAX;
+        for i in 0..count {
+            if on[i] && (best == usize::MAX || energy[i] > energy[best]) {
+                best = i;
+            }
+        }
+        best
+    };
+    let largest_void = |energy: &[f64], on: &[bool]| {
+        let mut best = usize::MAX;
+        for i in 0..count {
+            if !on[i] && (best == usize::MAX || energy[i] < energy[best]) {
+                best = i;
+            }
+        }
+        best
+    };
+
+    // A sparse white-noise seed, about a tenth of the pixels.
+    for i in 0..count {
+        if unit(hash3((i % n) as i32, (i / n) as i32, 0, 919)) < 0.1 {
+            toggle(&mut energy, &mut on, i, true);
+        }
+    }
+    let seeded = on.iter().filter(|&&v| v).count();
+    loop {
+        let c = tightest(&energy, &on);
+        toggle(&mut energy, &mut on, c, false);
+        let v = largest_void(&energy, &on);
+        if v == c {
+            toggle(&mut energy, &mut on, c, true);
+            break;
+        }
+        toggle(&mut energy, &mut on, v, true);
+    }
+
+    let mut rank = vec![0usize; count];
+    let (seed_energy, seed_on) = (energy.clone(), on.clone());
+    for r in (0..seeded).rev() {
+        let c = tightest(&energy, &on);
+        rank[c] = r;
+        toggle(&mut energy, &mut on, c, false);
+    }
+    energy = seed_energy;
+    on = seed_on;
+    for r in seeded..count {
+        let v = largest_void(&energy, &on);
+        rank[v] = r;
+        toggle(&mut energy, &mut on, v, true);
+    }
+    rank.iter().map(|&r| (r * 256 / count) as u8).collect()
+}
+
 /// The baked noise, kept alive for the procedural sky's bind group.
 pub(super) struct CloudNoise {
     _shape: wgpu::Texture,
     _detail: wgpu::Texture,
     _warp: wgpu::Texture,
+    _blue_noise: wgpu::Texture,
     pub(super) shape_view: wgpu::TextureView,
     pub(super) detail_view: wgpu::TextureView,
     pub(super) warp_view: wgpu::TextureView,
+    pub(super) blue_noise_view: wgpu::TextureView,
     pub(super) sampler: wgpu::Sampler,
+}
+
+/// A `size`² R8 texture, one level: the shader reads it texel for texel.
+fn upload_2d(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, size: u32, data: &[u8]) -> wgpu::Texture {
+    let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size), rows_per_image: Some(size) },
+        extent,
+    );
+    texture
 }
 
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, size: u32, level0: Vec<u8>) -> wgpu::Texture {
@@ -289,6 +417,9 @@ impl CloudNoise {
         let shape_view = shape.create_view(&wgpu::TextureViewDescriptor::default());
         let warp_view = warp.create_view(&wgpu::TextureViewDescriptor::default());
         let detail_view = detail.create_view(&wgpu::TextureViewDescriptor::default());
+        let blue_noise =
+            upload_2d(device, queue, "cloud_blue_noise", BLUE_NOISE_SIZE, &blue_noise(BLUE_NOISE_SIZE));
+        let blue_noise_view = blue_noise.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cloud_noise_sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -299,13 +430,75 @@ impl CloudNoise {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        Self { _shape: shape, _detail: detail, _warp: warp, shape_view, detail_view, warp_view, sampler }
+        Self {
+            _shape: shape,
+            _detail: detail,
+            _warp: warp,
+            _blue_noise: blue_noise,
+            shape_view,
+            detail_view,
+            warp_view,
+            blue_noise_view,
+            sampler,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blue_noise_is_deterministic_and_uses_every_value_equally() {
+        let tile = blue_noise(BLUE_NOISE_SIZE);
+        assert_eq!(tile, blue_noise(BLUE_NOISE_SIZE), "same size, same tile");
+        assert_eq!(tile.len(), (BLUE_NOISE_SIZE * BLUE_NOISE_SIZE) as usize);
+        let mut histogram = [0u32; 256];
+        for &v in &tile {
+            histogram[v as usize] += 1;
+        }
+        let each = BLUE_NOISE_SIZE * BLUE_NOISE_SIZE / 256;
+        assert!(histogram.iter().all(|&c| c == each), "every value {each} times: {histogram:?}");
+    }
+
+    #[test]
+    fn blue_noise_has_little_low_frequency_energy_even_across_the_seam() {
+        let n = BLUE_NOISE_SIZE as usize;
+        let tile: Vec<f64> = blue_noise(BLUE_NOISE_SIZE).iter().map(|&v| (v as f64 + 0.5) / 256.0).collect();
+        // White noise's 4x4 block means vary by 1/12/16. The blocks start
+        // two pixels in, so half of them straddle the tile's seam.
+        let mut sum = 0.0;
+        let mut sum2 = 0.0;
+        let blocks = (n / 4) * (n / 4);
+        for by in 0..n / 4 {
+            for bx in 0..n / 4 {
+                let mut mean = 0.0;
+                for k in 0..16 {
+                    let x = (bx * 4 + 2 + k % 4) % n;
+                    let y = (by * 4 + 2 + k / 4) % n;
+                    mean += tile[y * n + x] / 16.0;
+                }
+                sum += mean;
+                sum2 += mean * mean;
+            }
+        }
+        let mean = sum / blocks as f64;
+        let variance = sum2 / blocks as f64 - mean * mean;
+        let white = 1.0 / 12.0 / 16.0;
+        eprintln!("4x4 block-mean variance: blue {variance:.6}, white {white:.6}");
+        assert!(variance < white / 4.0, "blue {variance} vs white {white}");
+        // And neighbours are further apart than white noise's 1/3.
+        let mut step = 0.0;
+        for y in 0..n {
+            for x in 0..n {
+                step += (tile[y * n + x] - tile[y * n + (x + 1) % n]).abs();
+                step += (tile[y * n + x] - tile[((y + 1) % n) * n + x]).abs();
+            }
+        }
+        let step = step / (2 * n * n) as f64;
+        eprintln!("mean neighbour step: blue {step:.3}, white 0.333");
+        assert!(step > 0.36, "neighbour step {step}");
+    }
 
     #[test]
     fn noise_tiles_across_every_face() {
@@ -438,6 +631,9 @@ mod tests {
             let decl = format!("const {name}: f32 = {size}.0;");
             assert!(src.contains(&decl), "procedural sky must declare `{decl}`");
         }
+        // The march tiles the blue noise at its baked size.
+        let decl = format!("const VC_BLUE_NOISE_SIZE: u32 = {BLUE_NOISE_SIZE}u;");
+        assert!(src.contains(&decl), "procedural sky must declare `{decl}`");
     }
 
     #[test]

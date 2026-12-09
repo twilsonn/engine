@@ -3225,6 +3225,17 @@ impl Renderer {
                     cloud_map_entries[0],
                     cloud_map_entries[1],
                     cloud_map_entries[2],
+                    // The march's blue-noise ray offsets (`cloud_noise.rs`).
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 12,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let volumetric = volumetric_clouds::VolumetricClouds::new(

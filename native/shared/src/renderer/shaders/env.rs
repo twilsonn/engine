@@ -232,6 +232,23 @@ mod tests {
     }
 
     #[test]
+    fn volumetric_march_offsets_rays_with_blue_noise() {
+        let start = PROCEDURAL_SKY_SHADER_WGSL.find("fn cloud_march_fs(").expect("cloud_march_fs exists");
+        let len = PROCEDURAL_SKY_SHADER_WGSL[start..].find("\n}\n").expect("cloud_march_fs ends");
+        let body = &PROCEDURAL_SKY_SHADER_WGSL[start..start + len];
+        assert!(
+            PROCEDURAL_SKY_SHADER_WGSL.contains("@group(0) @binding(12) var cloud_blue_noise_tex: texture_2d<f32>;"),
+            "procedural sky declares the blue noise at binding 12"
+        );
+        assert!(body.contains("textureLoad(cloud_blue_noise_tex"), "the ray offset reads the blue noise");
+        assert!(body.contains("let jitter = fract(bn + u.intensity.w * 0.618034);"), "stepped per frame by the golden ratio");
+        assert!(
+            !body.contains("fract(vc_pixel_noise(vec2<u32>(in.clip_pos.xy)) + u.intensity.w"),
+            "the ray offset no longer comes from the white-noise hash"
+        );
+    }
+
+    #[test]
     fn volumetric_density_is_shaped_by_the_cloud_maps() {
         let start = PROCEDURAL_SKY_SHADER_WGSL.find("fn vc_density(").expect("vc_density exists");
         let len = PROCEDURAL_SKY_SHADER_WGSL[start..].find("\n}\n").expect("vc_density ends");
@@ -829,6 +846,8 @@ struct SunUniforms {
 @group(0) @binding(9) var cloud_coverage_tex: texture_2d<f32>;
 @group(0) @binding(10) var cloud_height_lut_tex: texture_2d<f32>;
 @group(0) @binding(11) var cloud_displacement_tex: texture_2d<f32>;
+// A tile of blue noise for the march's ray offsets (renderer/cloud_noise.rs).
+@group(0) @binding(12) var cloud_blue_noise_tex: texture_2d<f32>;
 
 // The volumetric clouds are marched at half resolution (`cloud_march_fs`),
 // blended with the reprojected last frames (`cloud_resolve_fs`) and sampled
@@ -993,6 +1012,7 @@ const VC_EROSION_GAIN: f32 = 2.0;
 const VC_SHAPE_TEXELS: f32 = 128.0;
 const VC_DETAIL_FREQ: f32 = 4.0;
 const VC_DETAIL_TEXELS: f32 = 64.0;
+const VC_BLUE_NOISE_SIZE: u32 = 64u;
 
 // --- Cloud maps (RDR2) ---------------------------------------------------------
 
@@ -1425,13 +1445,17 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
     let cover = u.intensity.z;
     let terms = cloud_terms(sun_dir);
     // A per-pixel start offset that turns the step banding into grain, which
-    // the resolve then averages away over frames. White noise from an
-    // integer hash: interleaved gradient noise left a diagonal hatch on
-    // every cloud edge, and fract(sin(dot(...))) loses so much precision at
-    // pixel coordinates that it barely changed down a column, striping the
+    // the resolve then averages away over frames. Blue noise (RDR2 slide
+    // 51): white noise from an integer hash let neighbouring pixels draw
+    // similar offsets by chance, and the history's 3x3 neighbourhood kept
+    // those clumps as speckle; blue noise spreads every neighbourhood over
+    // 0..1. Interleaved gradient noise left a diagonal hatch on every cloud
+    // edge, and fract(sin(dot(...))) loses so much precision at pixel
+    // coordinates that it barely changed down a column, striping the
     // clouds. A golden-ratio step per frame gives each pixel a different,
     // evenly spread offset every frame.
-    let jitter = fract(vc_pixel_noise(vec2<u32>(in.clip_pos.xy)) + u.intensity.w * 0.618034);
+    let bn = textureLoad(cloud_blue_noise_tex, vec2<u32>(in.clip_pos.xy) % vec2<u32>(VC_BLUE_NOISE_SIZE), 0).r;
+    let jitter = fract(bn + u.intensity.w * 0.618034);
     // A cumulus' shaded side and belly are lit by the blue sky dome: bluer
     // than the flat deck's grey (reference photos put blue/red near 1.2).
     let ambient = terms.shade * vec3<f32>(0.9, 0.97, 1.12);
