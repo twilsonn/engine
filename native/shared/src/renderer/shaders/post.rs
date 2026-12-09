@@ -1365,10 +1365,7 @@ const TAA_CLOUD_CLEAR: f32 = 0.99;
 // through as drawn: sky_fs samples the clouds unjittered for that reason.
 fn taa_cloud_pixel(uv: vec2<f32>, depth: f32) -> bool {
     if (u.flags.z < 0.5 || depth < 0.9999) { return false; }
-    // A load: the history is 32-bit float, which not every GPU filters.
-    let size = vec2<f32>(textureDimensions(cloud_hist));
-    let at = clamp(vec2<i32>(uv * size), vec2<i32>(0), vec2<i32>(size) - 1);
-    return textureLoad(cloud_hist, at, 0).a < TAA_CLOUD_CLEAR;
+    return textureSampleLevel(cloud_hist, cloud_samp, uv, 0.0).a < TAA_CLOUD_CLEAR;
 }
 
 // The fast TAA (set_taa_fast; the mobile default), for TAA resolving at its

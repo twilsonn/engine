@@ -4,27 +4,32 @@
 //! Marching the cloud layer for every sky pixel every frame cost ~2.6 ms at
 //! 720p. Instead, before the scene pass:
 //!
-//! 1. `cloud_march` marches half the pixels of a quarter-resolution history
-//!    (W/2 x H/2), a checkerboard that alternates every frame, so each
-//!    history pixel gets a fresh ray every two frames. Each ray takes its own
-//!    point in its pixel and its own start offset along the march, from blue
-//!    noise stepped every frame. The old scheme marched one pixel of each 4x4
-//!    block of a full-resolution history a frame: fresh every sixteen frames,
-//!    with fifteen in sixteen of the screen history or a stretch of samples
-//!    4 pixels apart (blocky edges, trails and flicker).
-//! 2. `cloud_resolve` updates the history (ping-pong, quarter resolution):
-//!    each pixel fetches (bicubic) where its cloud was last frame, the wind's
-//!    drift included, at its own cloud's distance, and compares it with a box
-//!    of this frame's rays nearby at that distance, in a tonemapped YCoCg
-//!    space. A fresh pixel averages its ray in as a running mean of the rays
-//!    its history holds; a stale one keeps its history unless it lies well
-//!    outside the box. The history keeps each pixel's cloud distance beside
-//!    it, so near and far clouds (a plane in the layer) never blend.
+//! 1. `cloud_march` marches half the pixels of a quarter-resolution grid
+//!    (W/2 x H/2), a checkerboard that alternates every frame, so each grid
+//!    pixel gets a fresh ray every two frames (RDR2's sampling). Its ray lands
+//!    on each of the grid pixel's four screen pixels in turn (`vc_sub_px`), so
+//!    each screen pixel gets one every eight frames, at a blue-noise point in
+//!    it and a blue-noise start offset along the march, new every frame. The
+//!    old scheme marched one pixel of each 4x4 block a frame: fresh every
+//!    sixteen frames, with fifteen in sixteen of the screen history or a
+//!    stretch of samples 4 pixels apart (blocky edges, trails and flicker).
+//! 2. `cloud_resolve` updates a full-resolution history (ping-pong). RDR2
+//!    keeps it at the quarter resolution it marches at; upscaled, that capped
+//!    the error above the bar in every view but midday (results/T3.md). Each
+//!    pixel fetches (bicubic) where its cloud was last frame, the wind's drift
+//!    included, at its own cloud's distance, and compares it with a box of
+//!    this frame's rays nearby at that distance, in a tonemapped YCoCg space.
+//!    The pixel a ray landed on averages it in as a running mean of the rays
+//!    its history holds; the others keep their history unless it lies well
+//!    outside the box. A pixel with no history starts from this frame's
+//!    rays, read 4-tap (RDR2's upscale, depth-aware: `vc_estimate`). The
+//!    history keeps each pixel's cloud distance beside it, so near and far
+//!    clouds (a plane in the layer) never blend.
 //!
-//! The sky pass then upscales the resolved texture to the screen (bicubic,
-//! depth-aware: `vc_upscale`) instead of marching. All three are entry
-//! points of the procedural sky shader, so they share its uniforms, LUTs and
-//! noise (group 0); this module owns group 1, the temporal targets.
+//! The sky pass then samples the resolved texture (bicubic) instead of
+//! marching. All three are entry points of the procedural sky shader, so
+//! they share its uniforms, LUTs and noise (group 0); this module owns group
+//! 1, the temporal targets.
 //!
 //! 3. `cloud_shadow` marches the clouds' transmittance toward the sun into a
 //!    top-down map round the camera ([`CloudShadowMap`]), which the ground's
@@ -38,31 +43,25 @@ use super::Renderer;
 
 /// rgb = light scattered toward the camera, a = transmittance.
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// The history's colour: 32-bit, as at the settled weight an update smaller
-/// than half a half float's step rounds away (`the_history_keeps_full_float_precision`).
-/// Not filterable on every GPU: read with loads.
-const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 /// Distance to the cloud (m), for reprojection: f32, as it reaches 30 km.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// The fresh samples a history pixel holds (`vc_conf`), 0 up to
 /// 1 / BLEND - 1: f16 keeps the fractions the decay leaves.
 const CONFIDENCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// Weight of a fresh sample in a history that agrees with its neighbourhood,
-/// while the view holds still: a running mean of up to 31 rays (some 62
-/// frames, each pixel being fresh every other one). A pixel's per-frame
-/// change is this weight times its ray's noise, so with every pixel fresh
-/// every two frames (eight times the old rate) the old 1/8 flickered three
-/// times as much (sunset 0.21 against 0.07). Slower still (1/64) cost more
-/// error than it saved: each frame's drift resamples the history, which
-/// softens it the longer it lives (midday 0.78 -> 0.85).
-const BLEND: f32 = 1.0 / 32.0;
-/// The same weight once the history moves on screen (a turning camera):
-/// 1, the fresh pixels take their ray whole and the others keep last frame's
-/// history. Every fetch of a moving history resamples it, and a history
-/// carried through a turn came out of it softer than one started afresh:
-/// at 0.3 the error after the stop took 15-28 frames to fall back to the
-/// still view's, at 1 none (results/T3.md).
-const BLEND_MOVING: f32 = 1.0;
+/// while the view holds still: a running mean of up to 15 rays, some 120
+/// frames at a ray every eight frames a pixel. A pixel's per-frame change is
+/// this weight times its ray's noise, so it sets the flicker: at 1/8, sunset
+/// flicker 0.100, at 1/16 0.070, at 1/32 0.053. But each frame's drift
+/// resamples the history, which softens it the longer it lives (midday error
+/// 0.35 / 0.46 / 0.53), and below 1/16 an f16 history stalls (an update
+/// under half its step rounds away).
+const BLEND: f32 = 1.0 / 16.0;
+/// The same weight once the history moves on screen (a turning camera): each
+/// fetch then resamples it, and a slow weight trailed dark smears behind
+/// clouds. Turning error at 0.2 / 0.3 / 0.5 / 1: 0.89 / 0.78 / 0.68 / 0.69,
+/// the flicker while turning lowest at 0.5.
+const BLEND_MOVING: f32 = 0.5;
 
 /// `CloudTemporal` in the procedural sky shader.
 #[repr(C)]
@@ -170,7 +169,7 @@ pub(super) fn shadow_map_origin(cam: [f32; 3], sun: [f32; 3], base_y: f32) -> [f
 struct Targets {
     /// The history's size.
     size: (u32, u32),
-    /// The march target's: a quarter of the history's a side, or all of it
+    /// The march target's: a quarter of the history's width and half its height, or all of it
     /// for the reference ([`march_size`]).
     march_size: (u32, u32),
     /// Kept alive for their views.
@@ -218,37 +217,34 @@ pub(super) fn quality_uniform(level: f32) -> [f32; 4] {
     [if high { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
 }
 
-/// The history's size for a `w` x `h` render: a quarter of it, half a side
-/// (RDR2 slide 51), the width rounded up to an even number so the
-/// checkerboard march (half the history's width) covers exactly the same
-/// screen. Every pass maps it to the screen by uv, so the rounding only
-/// stretches it by a fraction of a pixel.
+/// The history's size for a `w` x `h` render: the render's, rounded up to a
+/// multiple of four, so the quarter-resolution grid the march samples (half
+/// a side) and its checkerboard (half the grid's width) cover exactly the
+/// same screen as the history.
 pub(super) fn history_size(w: u32, h: u32) -> (u32, u32) {
-    (w.div_ceil(2).max(1).next_multiple_of(2), h.div_ceil(2).max(1))
+    (w.div_ceil(4).max(1) * 4, h.div_ceil(4).max(1) * 4)
 }
 
 /// The most rays a reference pixel may take (`VC_MAX_REFERENCE_RAYS` in
 /// the shader): at 64 a 1280x720 reference frame takes about a second.
 pub(super) const MAX_REFERENCE_RAYS: u32 = 64;
 
-/// The march target's size for a history of `size`: half its width (one
-/// pixel of each pair along a row, a checkerboard that alternates every
-/// frame: `vc_checker_px`), or the whole history when the reference marches
-/// every pixel (`reference_rays` > 0).
+/// The march target's size for a history of `size`: half the width of the
+/// quarter-resolution grid (half the history a side), one grid pixel of each
+/// pair along a row, a checkerboard that alternates every frame
+/// (`vc_checker_px`); or the whole history when the reference marches every
+/// pixel (`reference_rays` > 0).
 pub(super) fn march_size(size: (u32, u32), reference_rays: f32) -> (u32, u32) {
     if reference_rays > 0.0 {
         size
     } else {
-        ((size.0 / 2).max(1), size.1.max(1))
+        ((size.0 / 4).max(1), (size.1 / 2).max(1))
     }
 }
 
-/// The history's and the march's sizes for a `w` x `h` render. The
-/// converged reference has its own full-resolution history, which the sky's
-/// upscale then reads texel for texel: what it shows is the reference
-/// itself, not a quarter-resolution copy of it.
+/// The history's and the march's sizes for a `w` x `h` render.
 pub(super) fn target_sizes(w: u32, h: u32, reference_rays: f32) -> ((u32, u32), (u32, u32)) {
-    let size = if reference_rays > 0.0 { (w.max(1), h.max(1)) } else { history_size(w, h) };
+    let size = history_size(w, h);
     (size, march_size(size, reference_rays))
 }
 
@@ -321,7 +317,7 @@ impl VolumetricClouds {
                 },
                 tex(1, true),
                 tex(2, false),
-                tex(3, false),
+                tex(3, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -405,7 +401,7 @@ impl VolumetricClouds {
             "cloud_resolve_pipeline",
             &resolve_layout,
             "cloud_resolve_fs",
-            &[target(HISTORY_FORMAT), target(CONFIDENCE_FORMAT), target(DEPTH_FORMAT)],
+            &[target(COLOR_FORMAT), target(CONFIDENCE_FORMAT), target(DEPTH_FORMAT)],
         );
         // Reads only group 0, like the march.
         let shadow_pipeline = pipeline(
@@ -464,8 +460,8 @@ impl VolumetricClouds {
         let raw = make("cloud_march_color", COLOR_FORMAT, march_size);
         let raw_depth = make("cloud_march_depth", DEPTH_FORMAT, march_size);
         let history = [
-            make("cloud_history_0", HISTORY_FORMAT, size),
-            make("cloud_history_1", HISTORY_FORMAT, size),
+            make("cloud_history_0", COLOR_FORMAT, size),
+            make("cloud_history_1", COLOR_FORMAT, size),
         ];
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let raw_view = view(&raw);
@@ -736,19 +732,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_history_is_a_quarter_of_the_render_and_never_zero() {
-        // W/2 x H/2 (RDR2 slide 51), the width even so the checkerboard's
-        // march target (half its width) covers it exactly.
-        assert_eq!(history_size(2560, 1440), (1280, 720));
-        assert_eq!(history_size(1281, 721), (642, 361));
-        assert_eq!(history_size(1, 1), (2, 1));
-        assert_eq!(history_size(0, 0), (2, 1));
+    fn the_history_is_the_render_rounded_to_four_and_never_zero() {
+        // Full resolution, a multiple of four so the quarter-resolution
+        // grid (half a side) and its checkerboard march (half its width)
+        // cover it exactly.
+        assert_eq!(history_size(2560, 1440), (2560, 1440));
+        assert_eq!(history_size(1281, 721), (1284, 724));
+        assert_eq!(history_size(1, 1), (4, 4));
+        assert_eq!(history_size(0, 0), (4, 4));
     }
 
     #[test]
-    fn the_march_covers_half_the_history_a_frame() {
-        assert_eq!(march_size((1280, 720), 0.0), (640, 720));
-        assert_eq!(march_size((2, 1), 0.0), (1, 1));
+    fn the_march_covers_half_the_quarter_resolution_grid_a_frame() {
+        // The grid is half the history a side; the march half its width.
+        assert_eq!(march_size((1280, 720), 0.0), (320, 360));
+        assert_eq!(march_size((4, 4), 0.0), (1, 2));
     }
 
     /// CPU copy of `vc_checker_px`, to check the pattern's coverage.
@@ -781,7 +779,26 @@ mod tests {
         assert!(shader_fn("vc_checker_px").contains("vec2<i32>(m.x * 2 + ((m.y + f) & 1), m.y)"));
         assert!(shader_fn("vc_fresh").contains("((px.x + px.y + i32(frame)) & 1) == 0"));
         assert!(shader_fn("cloud_march_fs").contains("vc_checker_px(vec2<i32>(in.clip_pos.xy), u.intensity.w)"));
-        assert!(shader_fn("cloud_resolve_fs").contains("vc_fresh(px, vc_t.params.x)"));
+        assert!(shader_fn("cloud_resolve_fs").contains("vc_fresh(q, vc_t.params.x)"));
+        // On its successive fresh frames a grid pixel's ray lands on each of
+        // its four screen pixels in turn: every screen pixel of the history
+        // gets one ray every eight frames.
+        let order = [(0, 0), (1, 1), (1, 0), (0, 1)];
+        let mut hits = vec![0; (4 * w * h) as usize];
+        for frame in 0..8 {
+            for my in 0..h {
+                for mx in 0..w / 2 {
+                    let (x, y) = checker_px((mx, my), frame);
+                    let o = order[((frame >> 1) & 3) as usize];
+                    hits[((2 * y + o.1) * 2 * w + 2 * x + o.0) as usize] += 1;
+                }
+            }
+        }
+        assert!(hits.iter().all(|&n| n == 1), "{hits:?}");
+        assert!(shader_fn("vc_sub_px").contains("vec2<i32>(0, 0), vec2<i32>(1, 1), vec2<i32>(1, 0), vec2<i32>(0, 1)"));
+        assert!(shader_fn("vc_sub_px").contains("order[(u32(frame) >> 1u) & 3u]"));
+        assert!(shader_fn("cloud_march_fs").contains("let p = q * 2 + vc_sub_px(u.intensity.w);"));
+        assert!(shader_fn("cloud_resolve_fs").contains("all((px & vec2<i32>(1)) == vc_sub_px(vc_t.params.x))"), "the resolve finds the pixel the ray landed on");
         // Nothing of the one-in-sixteen scheme is left.
         assert!(!src.contains("vc_block_offset"));
         assert!(!src.contains("vc_subpixel_jitter"));
@@ -793,7 +810,7 @@ mod tests {
         // Three decorrelated reads of the tile at the history pixel: the
         // start offset and the sub-pixel x, y, each stepped per frame by a
         // low-discrepancy sequence.
-        assert_eq!(march.matches("vc_blue_noise(q").count(), 3);
+        assert_eq!(march.matches("vc_blue_noise(p").count(), 3, "at the screen pixel the ray lands on");
         assert!(march.contains("fract(bn.x + f * 0.618034)"));
         assert!(march.contains("fract(bn.yz + f * vec2<f32>(0.7548777, 0.5698403))"));
         // Far rays keep a still start offset (Nubis 2023): the per-pixel
@@ -811,12 +828,9 @@ mod tests {
         assert!(layer.contains("a <= 0.0 || b <= 0.0"));
         assert!(layer.contains("abs(log2(a / b)) < VC_LAYER_SPREAD"));
         let resolve = shader_fn("cloud_resolve_fs");
-        assert!(resolve.contains("vc_same_layer(d, ref_depth)"), "the box is depth aware");
-        let up = shader_fn("vc_upscale");
-        assert!(up.contains("vc_same_layer(d, d_ref)"), "the upscale is depth aware");
-        // The layer is the one of the history pixel the screen pixel lies in.
-        assert!(up.contains("let d_ref = textureLoad(vc_hist_depth, vc_uv_px(uv, size), 0).r;"));
-        assert!(shader_fn("sky_fs").contains("c = vc_upscale(vc_ndc_to_uv(in.ndc));"));
+        assert!(resolve.contains("vc_same_layer(r.depth, ref_depth)"), "the box is depth aware");
+        let est = shader_fn("vc_estimate");
+        assert!(est.contains("vc_same_layer(t.depth, d_ref)"), "the 4-tap estimate is depth aware");
         // The history keeps its depth for both.
         let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
         assert!(src.contains("@group(1) @binding(6) var vc_hist_depth: texture_2d<f32>;"));
@@ -825,29 +839,42 @@ mod tests {
     }
 
     #[test]
-    fn the_history_keeps_full_float_precision() {
-        // At a still weight of 1/32 an update smaller than half a half
-        // float's step (1/2048 of the value) rounds away: an f16 history
-        // stalled up to 3% short of the mean (midday error 0.70 -> 0.84
-        // with the drift off, from the slower weight alone).
-        assert_eq!(HISTORY_FORMAT, wgpu::TextureFormat::Rgba32Float);
-        // Not filterable everywhere: every read is a load.
-        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
-        assert!(!src.contains("textureSampleLevel(vc_hist"));
-        assert!(!src.contains("vc_sample_catmull_rom(vc_hist"));
-        let taa = super::super::shaders::TAA_SHADER_WGSL;
-        assert!(!taa.contains("textureSampleLevel(cloud_hist"));
+    fn the_history_is_half_float_and_filterable() {
+        // Full resolution: 32-bit (needed only below a 1/16 still weight)
+        // would double the resolve's and the sky's reads, and is not
+        // filterable everywhere.
+        assert_eq!(COLOR_FORMAT, wgpu::TextureFormat::Rgba16Float);
+        assert!(BLEND >= 1.0 / 16.0, "f16 keeps updates of 1/{} of the value", (1.0 / BLEND) as u32);
+        assert!(shader_fn("vc_sample_history").contains("vc_sample_catmull_rom(vc_hist"));
     }
 
     #[test]
-    fn the_sky_upscales_the_clouds_bicubic_without_dither() {
-        // Bilinear (4 taps) left every edge a history pixel soft: sunset
-        // error 2.04 against 1.75 bicubic. RDR2's dithered pick of one tap
-        // needs TAA on the clouds and flickered 0.34 against 0.07.
-        let up = shader_fn("vc_upscale");
-        assert!(up.contains("1.0 + f.x * f.x * (-2.5 + 1.5 * f.x)"), "Catmull-Rom weights");
-        assert!(up.contains("clamp(acc / max(wsum, 1e-3), lo, hi)"), "no ringing past the four nearest");
-        assert!(!super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL.contains("VC_UPSCALE_DITHER"));
+    fn the_estimate_is_rdr2s_four_tap_and_not_dithered() {
+        // This frame's quarter-resolution rays, read 4-tap (RDR2's upscale,
+        // the cheaper; a dithered pick flickered 4-6x more), a grid pixel
+        // not marched this frame filled from its four marched sides.
+        let est = shader_fn("vc_estimate");
+        assert_eq!(est.matches("vc_grid_ray(").count(), 1);
+        assert!(est.contains("for (var k = 0; k < 4; k = k + 1)"));
+        // Read where this frame's rays landed, not at the grid pixels' centres.
+        assert!(est.contains("let sp = vec2<f32>(px - vc_sub_px(frame)) * 0.5;"));
+        assert!(!est.contains("vc_pixel_noise"));
+        assert!(shader_fn("vc_grid_ray").contains("if (vc_fresh(q, frame))"));
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(resolve.contains("vc_estimate(px, mmax, vc_t.params.x)"));
+        // The sky reads the full-resolution history, bicubic.
+        assert!(shader_fn("sky_fs").contains("c = vc_sample_history(vc_ndc_to_uv(in.ndc));"));
+        assert!(!super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL.contains("fn vc_upscale("));
+    }
+
+    #[test]
+    fn a_pixel_without_a_ray_keeps_its_history_even_while_moving() {
+        // The estimate is one frame of quarter-resolution rays: leaning a
+        // moving history on it added their noise (turning error 0.68 ->
+        // 1.82). It starts pixels that have no history.
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(resolve.contains("return VcResolveOut(kept, n, kept_depth);"));
+        assert!(resolve.contains("return VcResolveOut(cur, select(0.0, 1.0, fresh), cur_depth);"));
     }
 
     #[test]
@@ -856,7 +883,7 @@ mod tests {
         // near one with the near one; each pixel now uses its own: its fresh
         // sample's, else its history's.
         let resolve = shader_fn("cloud_resolve_fs");
-        assert!(resolve.contains("textureLoad(vc_hist_depth, vc_uv_px(uv0, qsize), 0).r"));
+        assert!(resolve.contains("textureLoad(vc_hist_depth, vc_uv_px(uv0, hsize), 0).r"));
         assert!(resolve.contains("let uv = vc_reproject(cam, dir, ref_depth);"));
     }
 
@@ -874,8 +901,8 @@ mod tests {
     fn history_is_read_bicubic_by_the_resolve() {
         // Through the clamped fetch: an unclamped one rang into dark rims
         // and coloured fringes at partly covered edges.
-        assert!(shader_fn("vc_sample_history").contains("1.0 + f.x * f.x * (-2.5 + 1.5 * f.x)"), "Catmull-Rom weights");
-        assert!(shader_fn("vc_sample_history").contains("clamp(r, near_lo, near_hi)"));
+        assert!(shader_fn("vc_sample_history").contains("vc_sample_catmull_rom(vc_hist"));
+        assert!(shader_fn("sky_fs").contains("vc_sample_history("));
         assert!(shader_fn("cloud_resolve_fs").contains("vc_sample_history("));
         assert!(!shader_fn("cloud_resolve_fs").contains("textureSampleLevel(vc_hist"));
     }
@@ -910,9 +937,9 @@ mod tests {
         // A pixel with cloud does not, sky behind included: TAA leaves it as
         // drawn (below), so a jitter there would wobble it every frame (the
         // sun's disk behind a thin cloud flickered).
-        assert!(sky.contains("vc_upscale(vc_ndc_to_uv(in.ndc))"), "clouds unjittered");
+        assert!(sky.contains("vc_sample_history(vc_ndc_to_uv(in.ndc))"), "clouds unjittered");
         assert!(sky.contains("if (c.a < VC_TAA_CLEAR) { ndc = in.ndc; }"));
-        assert!(!sky.contains("vc_upscale(vc_ndc_to_uv(ndc))"));
+        assert!(!sky.contains("vc_sample_history(vc_ndc_to_uv(ndc))"));
         // Sky and TAA agree on what a cloud pixel is.
         let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
         let taa = super::super::shaders::TAA_SHADER_WGSL;
@@ -944,7 +971,7 @@ mod tests {
         let owns = &owns[..owns.find("\n}\n").unwrap()];
         assert!(owns.contains("u.flags.z < 0.5"), "only while the clouds are resolved this frame");
         assert!(owns.contains("depth < 0.9999"), "sky pixels only");
-        assert!(owns.contains("textureLoad(cloud_hist, at, 0).a < TAA_CLOUD_CLEAR"));
+        assert!(owns.contains("textureSampleLevel(cloud_hist, cloud_samp, uv, 0.0).a < TAA_CLOUD_CLEAR"));
         // The pipelines read the history through the clouds' own group 1.
         let module = wgpu::naga::front::wgsl::parse_str(taa).expect("TAA parses");
         wgpu::naga::valid::Validator::new(
@@ -1185,12 +1212,10 @@ mod tests {
     }
 
     #[test]
-    fn the_reference_marches_every_pixel_of_the_render() {
-        // Its own full-resolution history, so the sky's upscale reads it
-        // texel for texel: the reference is what the screen should show.
-        assert_eq!(target_sizes(1280, 720, 0.0), ((640, 360), (320, 360)));
+    fn the_reference_marches_every_pixel_of_the_history() {
+        assert_eq!(target_sizes(1280, 720, 0.0), ((1280, 720), (320, 360)));
         assert_eq!(target_sizes(1280, 720, 16.0), ((1280, 720), (1280, 720)));
-        assert_eq!(target_sizes(0, 0, 16.0), ((1, 1), (1, 1)));
+        assert_eq!(target_sizes(1281, 721, 16.0), ((1284, 724), (1284, 724)));
     }
 
     #[test]
