@@ -63,6 +63,8 @@ mod capability_api;
 mod card_capture_pass;
 mod cloud_maps;
 mod cloud_noise;
+#[cfg(test)]
+mod cloud_shell_tests;
 mod volumetric_clouds;
 use card_capture_pass::CardCaptureDraw;
 mod color_grade;

@@ -226,7 +226,7 @@ mod tests {
         // as the shadow pass already accounts for: the march's mip comes
         // from the wider of the pixel and the step it is taking.
         assert!(
-            body.contains("let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_coarse, dt_fine, fine)));"),
+            body.contains("let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_probe, dt_fine, fine)));"),
             "vc_march picks the noise mip from max(pixel, step)"
         );
     }
@@ -820,6 +820,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 // drift apart — which is exactly how they got out of sync in the first place.
 pub(in crate::renderer) const PROCEDURAL_SKY_SHADER_WGSL: &str = concat!(
     include_str!("../../../shaders/common/clouds.wgsl"),
+    include_str!("../../../shaders/common/cloud_shell.wgsl"),
     r#"
 struct SkyUniforms {
     // xyz = camera basis (pre-scaled by tan(fovy/2) and aspect).
@@ -900,7 +901,7 @@ struct CloudTemporal {
 const VC_TAA_CLEAR: f32 = 0.99;
 // This frame's march, half the history's pixels (a checkerboard,
 // vc_checker_px): rgb = light scattered toward the camera, a = transmittance
-// of the sky behind, haze and the far fade already folded in.
+// of the sky behind, the deck past the marched range and the aerial perspective folded in.
 @group(1) @binding(1) var vc_raw: texture_2d<f32>;
 // Transmittance-weighted distance to the cloud (m), 0 where there is none.
 @group(1) @binding(2) var vc_raw_depth: texture_2d<f32>;
@@ -1052,10 +1053,12 @@ fn vc_high_quality() -> bool {
 const VC_AO_PROBE: f32 = 150.0;
 const VC_AO: f32 = 0.4;
 const VC_MAX_DIST: f32 = 60000.0;  // nothing is marched beyond this
-const VC_MAX_SPAN: f32 = 4000.0;   // longest stretch of slab one ray marches: near the horizon
-                                   // a longer one gets steps too coarse for the shapes
-const VC_FADE: f32 = 12000.0;      // distance haze over the clouds (until aerial perspective):
-                                   // gaussian, 0.94 left at 3 km, 0.64 at 8, 0.21 at 15
+// Steps at least this many metres per metre of distance. The shell's rays
+// near the horizon cross tens of km of band (a flat slab's were cut at
+// 4 km); at the near steps' lengths they doubled the march's cost, while a
+// pixel there is already tens of metres wide.
+const VC_COARSE_GROW: f32 = 0.005; // a probe every 250 m at 50 km
+const VC_FINE_GROW: f32 = 0.002;   // a fine step every 100 m at 50 km
 // A still view keeps a history this many times further outside the box than
 // a moving one (cloud_resolve_fs).
 const VC_TOL_STILL: f32 = 4.0;
@@ -1134,6 +1137,10 @@ fn vc_base() -> f32 {
     return u.cloud.y - 0.4 * u.volume.y;
 }
 
+fn vc_cam() -> vec3<f32> {
+    return vec3<f32>(u.right.w, u.up.w, u.forward.w);
+}
+
 // The fair cover and layer smoothstep are common/clouds.wgsl's
 // (CLOUD_FAIR_COVER, cloud_map_density).
 
@@ -1152,7 +1159,8 @@ fn vc_base() -> f32 {
 // camera ray's pixel), or 0 for the sharp surface.
 fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f32, edge: f32) -> f32 {
     let thick = u.volume.y;
-    let h = (p.y - vc_base()) / thick;
+    // Heights on the shell round the planet (cloud_shell.wgsl).
+    let h = (vc_shell_height(p, vc_cam()) - vc_base()) / thick;
     if (h <= 0.0 || h >= 1.0) { return 0.0; }
     // The whole field drifts with the wind (RDR2 moves only the noise, so
     // its clouds form and fade in place under a static map).
@@ -1279,6 +1287,7 @@ struct VcResult {
     scattered: vec3<f32>,
     transmittance: f32,
     depth: f32,  // transmittance-weighted distance to the cloud, 0 if none
+    entry: f32,  // where the ray enters the band (VC_NO_SHELL if never), marched or not
 };
 
 // Optical depth from `p` toward the sun (Nubis 2017's light cone). Steps
@@ -1352,24 +1361,19 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     res.scattered = vec3<f32>(0.0);
     res.transmittance = 1.0;
     res.depth = 0.0;
+    res.entry = VC_NO_SHELL;
     let thick = u.volume.y;
     // Only the part of the band the weather fills: a thin layer high in a
-    // deep band is reached before VC_MAX_SPAN runs out at low angles.
+    // deep band is entered nearer and left sooner.
     let base = vc_base() + thick * u.weather.x;
     let top = vc_base() + thick * u.weather.y;
     if (top <= base) { return res; }
-    var t0 = 0.0;
-    var t1 = 0.0;
-    if (abs(dir.y) < 1e-4) {
-        if (cam.y <= base || cam.y >= top) { return res; }
-        t1 = VC_MAX_DIST;
-    } else {
-        let ta = (base - cam.y) / dir.y;
-        let tb = (top - cam.y) / dir.y;
-        t0 = max(min(ta, tb), 0.0);
-        t1 = min(max(ta, tb), VC_MAX_DIST);
-    }
-    t1 = min(t1, t0 + VC_MAX_SPAN);
+    // The shell bounds every ray, the level ones too (cloud_shell.wgsl):
+    // no stretch of it is cut short.
+    let span = vc_shell_span(cam, dir, base, top, VC_MAX_DIST);
+    res.entry = span.x;
+    let t0 = span.x;
+    let t1 = span.y;
     if (t1 <= t0) { return res; }
 
     let high = vc_high_quality();
@@ -1387,16 +1391,18 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     for (var i = 0; i < VC_MAX_ITER; i = i + 1) {
         if (t >= t1) { break; }
         let p = cam + dir * t;
-        let dt_fine = clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high));
-        let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_coarse, dt_fine, fine)));
+        let dt_fine = max(clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high)),
+            t * VC_FINE_GROW);
+        let dt_probe = max(dt_coarse, t * VC_COARSE_GROW);
+        let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_probe, dt_fine, fine)));
         if (!fine) {
             if (vc_density(p, cover, false, select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high), footprint, 0.0) > 0.0) {
                 // Back up one probe and walk the cloud finely from there.
                 fine = true;
                 empty_run = 0;
-                t = max(t - dt_coarse, t0);
+                t = max(t - dt_probe, t0);
             } else {
-                t = t + dt_coarse;
+                t = t + dt_probe;
             }
             continue;
         }
@@ -1423,7 +1429,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             let sigma = d * VC_SIGMA;
             // Powder: the dark edges of a cloud seen away from the sun.
             let powder = mix(1.0 - exp(-sigma * 60.0), 1.0, 0.5 + 0.5 * cos_t);
-            let h = clamp((p.y - base) / thick, 0.0, 1.0);
+            let h = clamp((vc_shell_height(p, cam) - base) / thick, 0.0, 1.0);
             // Sky light: the underside sees the dark ground, the top the sky.
             // Creases (high quality): less sky reaches a point with cloud
             // above it, which shades the folds between billows and the
@@ -1558,10 +1564,15 @@ fn cloud_shadow_fs(in: VsOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.ndc.x * 0.5 + 0.5, 0.5 - in.ndc.y * 0.5);
     let base_xz = u.displace.zw + (uv - 0.5) * CLOUD_SHADOW_EXTENT;
     // Through the part of the band the weather fills (the march's span),
-    // along the sun ray that leaves this point of the base.
+    // along the sun ray that leaves this point of the base: the ray the
+    // ground follows up to the flat base (cloud_shadow_from_map). The band is
+    // the shell's (cloud_shell.wgsl), lower here by the curvature's `drop`
+    // (2.5 m at the map's corners), so the march starts that much earlier.
     let span = u.weather.y - u.weather.x;
     if (span <= 0.0) { return vec4<f32>(1.0); }
-    let start = vec3<f32>(base_xz.x, vc_base(), base_xz.y) + sun_dir * (u.volume.y * u.weather.x / sun_dir.y);
+    let flat_base = vec3<f32>(base_xz.x, vc_base(), base_xz.y);
+    let drop = vc_shell_height(flat_base, vc_cam()) - vc_base();
+    let start = flat_base + sun_dir * ((u.volume.y * u.weather.x - drop) / sun_dir.y);
     let step = u.volume.y * span / sun_dir.y / f32(CLOUD_SHADOW_STEPS);
     // The noise read at the texel's footprint or the step, whichever is wider.
     let texel = CLOUD_SHADOW_EXTENT / CLOUD_SHADOW_SIZE;
@@ -1659,9 +1670,51 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
     return vc_march_ray(dir, sun_dir, jitter, bn.x, pixel_angle);
 }
 
-// One ray of the march toward `dir`, the far fade and haze folded in.
+// Aerial perspective over what lies `d` metres from the camera along `dir`
+// (Hillaire 2016 sec 5.9.1: applied at the clouds' mean distance), from the
+// sky's own LUTs, so far cloud takes the haze the sky itself shows there.
+struct VcAerial {
+    transmittance: vec3<f32>,  // from the camera to the point
+    inscatter: vec3<f32>,      // light the air scatters toward the camera before it
+};
+
+fn vc_aerial(cam_y: f32, dir: vec3<f32>, d: f32) -> VcAerial {
+    var out: VcAerial;
+    // In km, from the sky's camera (GROUND_R + 0.5 km, as the sky-view LUT
+    // has it) raised by the camera's own height.
+    let r_c = GROUND_R + 0.5 + max(cam_y, 0.0) * 0.001;
+    let dk = max(d, 0.0) * 0.001;
+    let mu = dir.y;
+    let r_p = sqrt(r_c * r_c + dk * dk + 2.0 * r_c * mu * dk);
+    let mu_p = clamp((r_c * mu + dk) / r_p, -1.0, 1.0);
+    // The LUT holds the transmittance to the top of the atmosphere: the
+    // stretch between the two points is the ratio of the two looked up along
+    // the upward ray (a downward one reversed).
+    var t: vec3<f32>;
+    if (mu >= 0.0) {
+        t = sample_transmittance(r_c, mu) / max(sample_transmittance(r_p, mu_p), vec3<f32>(1e-6));
+    } else {
+        t = sample_transmittance(r_p, -mu_p) / max(sample_transmittance(r_c, -mu), vec3<f32>(1e-6));
+    }
+    t = clamp(t, vec3<f32>(0.0), vec3<f32>(1.0));
+    // The light scattered in before the point: the sky's radiance along the
+    // ray (all the way out) times the share of the ray's extinction that lies
+    // before the point, (1 - T) / (1 - T to the top), as if each stretch of
+    // air sent the same light per unit of extinction. Below the horizon, the
+    // horizon ring the sky draws there (sky_fs).
+    let sky_dir = normalize(vec3<f32>(dir.x, max(dir.y, 0.012), dir.z));
+    let sky = textureSampleLevel(sky_view_lut, lut_samp, dir_to_sky_uv(sky_dir), 0.0).rgb * u.intensity.x;
+    let t_sky = sample_transmittance(r_c, sky_dir.y);
+    let share = clamp((1.0 - t) / max(1.0 - t_sky, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+    out.transmittance = t;
+    out.inscatter = sky * share;
+    return out;
+}
+
+// One ray of the march toward `dir`, with the deck past the marched range
+// and the aerial perspective folded in.
 fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, still_jitter: f32, pixel_angle: f32) -> CloudMarchOut {
-    let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
+    let cam = vc_cam();
     let cover = u.intensity.z;
     let terms = cloud_terms(sun_dir);
     // A cumulus' shaded side and belly are lit by the blue sky dome: bluer
@@ -1669,36 +1722,37 @@ fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, still_jitter: f
     let ambient = terms.shade * vec3<f32>(0.9, 0.97, 1.12);
     let vc = vc_march(cam, dir, sun_dir, cover, terms.sun_col * terms.daylight * VC_SUN, ambient, jitter,
         still_jitter, pixel_angle);
-    // Far cloud fades into what lies beyond it: the sky under fair weather,
+    // Seen from under the band, the deck past the marched range (and where a
+    // ray ends on the ground before reaching it, under the horizon ring the
+    // sky draws there) is filled by its mean look: clear under fair weather,
     // the deck's own grey under a closing one, so an overcast reaches the
-    // horizon instead of leaving a strip of blue below it. Both fades are
-    // folded into (scattered, transmittance), so the sky pass only does
-    // sky * a + rgb:  mix(far, sky * T + S, k) with far = mix(sky, shade, closed)
-    // is sky * (k T + (1 - k)(1 - closed)) + k S + (1 - k) closed shade.
+    // horizon instead of leaving a strip of blue below it. The aerial
+    // perspective then hazes it like any far cloud. From inside or above the
+    // band the rays that miss it look into clear sky.
     let closed = smoothstep(0.55, 0.95, cover);
-    // Haze over distant cloud, and over the last few degrees above the
-    // horizon, where distant cloud bases (flat, at the layer's floor) would
-    // stack into one bright line. Gaussian in distance rather than
-    // exponential: the clouds overhead stay crisp, while far ones, a few
-    // history pixels across, where the march's noise and aliasing show most
-    // and the flat exp(-d / 16 km) left them at half strength at 10 km,
-    // fade into the sky.
-    let fade = vc.depth / VC_FADE;
-    let haze = exp(-fade * fade) * smoothstep(0.0, 0.04, dir.y);
-    var keep = haze;
-    // Rays that would meet the deck only past the marched range.
     let base = vc_base();
+    var fill = 0.0;
+    var fill_depth = 0.0;
     if (cam.y < base) {
-        if (dir.y > 0.0) {
-            keep = keep * (1.0 - smoothstep(VC_MAX_DIST * 0.4, VC_MAX_DIST, (base - cam.y) / dir.y));
-        } else {
-            keep = 0.0;
-        }
+        // Where a level ray meets the base, near enough (the shell's horizon).
+        let horizon = sqrt(2.0 * VC_PLANET_R * (base - cam.y));
+        fill_depth = min(vc.entry, horizon);
+        fill = smoothstep(VC_MAX_DIST * 0.4, VC_MAX_DIST, fill_depth);
     }
+    let keep = 1.0 - fill;
+    let color = keep * vc.scattered + fill * closed * terms.shade;
+    let transmittance = keep * vc.transmittance + fill * (1.0 - closed);
+    // The haze at the mean distance of what the ray sees, each part
+    // weighted by how much of the sky behind it hides.
+    let w_cloud = keep * (1.0 - vc.transmittance);
+    let w_fill = fill * closed;
+    let depth = (w_cloud * vc.depth + w_fill * fill_depth) / max(w_cloud + w_fill, 1e-6);
+    let air = vc_aerial(cam.y, dir, depth);
+    // What the sky pass shows is sky * a + rgb: the cloud seen through the
+    // air before it, and that air's own light where the cloud hides the sky
+    // (the sky-view radiance already holds it where the sky shows through).
     var out: CloudMarchOut;
-    out.color = vec4<f32>(
-        keep * vc.scattered + (1.0 - keep) * closed * terms.shade,
-        keep * vc.transmittance + (1.0 - keep) * (1.0 - closed));
+    out.color = vec4<f32>(air.transmittance * color + (1.0 - transmittance) * air.inscatter, transmittance);
     out.depth = vc.depth;
     return out;
 }

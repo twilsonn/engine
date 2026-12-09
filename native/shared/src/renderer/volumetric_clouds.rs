@@ -1283,10 +1283,28 @@ mod tests {
     }
 
     #[test]
-    fn distant_clouds_fade_on_a_gaussian() {
-        // exp(-d / 16 km) left clouds 10 km out at half strength, where the
-        // march's noise shows most; the gaussian keeps near ones crisp.
-        assert!(shader_fn("vc_march_ray").contains("exp(-fade * fade)"));
+    fn the_band_is_a_shell_round_the_planet_with_no_span_cut() {
+        // HZD 2015 / Nubis 2017: the march, the density's height and the
+        // shadow map all use the shell (cloud_shell_tests.rs checks its
+        // geometry), so the ground's shadows stay under the clouds.
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        assert!(src.contains("const VC_PLANET_R: f32 = 6360000.0;"), "the sky's planet radius, in metres");
+        assert!(!src.contains("VC_MAX_SPAN"), "no cut of a ray's stretch of slab");
+        assert!(shader_fn("vc_march").contains("vc_shell_span("));
+        assert!(shader_fn("vc_density").contains("vc_shell_height("));
+        assert!(shader_fn("cloud_shadow_fs").contains("vc_shell_height("));
+    }
+
+    #[test]
+    fn far_clouds_take_the_skys_aerial_perspective_not_a_fade() {
+        // Hillaire 2016 sec 5.9.1: at the clouds' mean distance, from the
+        // sky's own LUTs; the gaussian VC_FADE and the horizon fade are gone.
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        assert!(!src.contains("VC_FADE"));
+        let ray = shader_fn("vc_march_ray");
+        assert!(ray.contains("vc_aerial(") && !ray.contains("smoothstep(0.0, 0.04, dir.y)"));
+        let aerial = shader_fn("vc_aerial");
+        assert!(aerial.contains("sample_transmittance(") && aerial.contains("sky_view_lut"));
     }
 
     // CPU copies of the shader's vc_to_clip, vc_from_clip and clip, to check
