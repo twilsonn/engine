@@ -249,6 +249,23 @@ mod tests {
     }
 
     #[test]
+    fn volumetric_density_filters_the_camera_rays_edge_over_the_pixel() {
+        let start = PROCEDURAL_SKY_SHADER_WGSL.find("fn vc_march(").expect("vc_march exists");
+        let len = PROCEDURAL_SKY_SHADER_WGSL[start..].find("\n}\n").expect("vc_march ends");
+        let body = &PROCEDURAL_SKY_SHADER_WGSL[start..start + len];
+        assert!(
+            body.contains("vc_density(p, cover, true, 0.0, footprint, max(t, 1.0) * pixel_angle)"),
+            "the camera ray's samples pass the pixel's width as the edge filter"
+        );
+        // The light, crease and shadow reads keep the sharp surface their
+        // shading was tuned on; filtered too, the clouds grew.
+        assert!(body.contains("footprint + 1.0, 0.0)") && body.contains("footprint + 2.0, 0.0)"));
+        assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("return vc_filtered_ramp(surface * stretch, width * stretch) * u.volume.z;"));
+        // The box-filtered ramp: a point edge unchanged, the middle of a wide one at half.
+        assert!(PROCEDURAL_SKY_SHADER_WGSL.contains("fn vc_filtered_ramp(x: f32, w: f32) -> f32 {"));
+    }
+
+    #[test]
     fn volumetric_density_is_shaped_by_the_cloud_maps() {
         let start = PROCEDURAL_SKY_SHADER_WGSL.find("fn vc_density(").expect("vc_density exists");
         let len = PROCEDURAL_SKY_SHADER_WGSL[start..].find("\n}\n").expect("vc_density ends");
@@ -1083,7 +1100,9 @@ fn vc_base() -> f32 {
 // filtered instead of aliased (which the march's per-frame jitter turned
 // into sparkle). A texel narrower than the step falls between samples just
 // as one narrower than the pixel does.
-fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f32) -> f32 {
+// `edge` is the width in metres to anti-alias the cloud's surface over (a
+// camera ray's pixel), or 0 for the sharp surface.
+fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f32, edge: f32) -> f32 {
     let thick = u.volume.y;
     let h = (p.y - vc_base()) / thick;
     if (h <= 0.0 || h >= 1.0) { return 0.0; }
@@ -1146,7 +1165,36 @@ fn vc_density(p: vec3<f32>, cover: f32, detail: bool, margin: f32, footprint: f3
         surface = surface - (erode - VC_ERODE_MEAN) * select(VC_ERODE_LOW, VC_ERODE, high)
             * u.volume.w * detail_fade;
     }
-    return clamp(surface * stretch, 0.0, 1.0) * u.volume.z;
+    // Analytic anti-aliasing: the clamp below is a ramp in `surface`, and a
+    // camera ray's sample stands for a pixel `edge` metres wide, so it gets
+    // the ramp averaged over the surface values that pixel spans instead of
+    // its value at one point. Read at a point, the eroded surface's stretch
+    // made a cloud's edge a step a few metres wide, which each pixel took
+    // whole or missed: stair-stepped rims. The surface's slope comes from the
+    // noises' cell sizes (four cells a tile) times how far each erodes.
+    // Capped at the probe margin, so a softened edge never reaches past what
+    // the coarse probe dilates to. The light, crease and shadow-map reads
+    // pass 0: their shading was tuned on the sharp surface.
+    var slope = min(lut.b * VC_EROSION_GAIN, 1.0) * VC_SHAPE_FREQ;
+    if (detail && u.volume.w > 0.0) {
+        slope = slope + select(VC_ERODE_LOW, VC_ERODE, high) * u.volume.w * detail_fade * VC_DETAIL_FREQ;
+    }
+    let width = min(slope * 4.0 * u.cloud.z * edge, select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high));
+    return vc_filtered_ramp(surface * stretch, width * stretch) * u.volume.z;
+}
+
+// clamp(x, 0, 1) averaged over x +- w / 2 (a box filter): the difference of
+// its integral, 0 below 0, x^2 / 2 up to 1, then x - 1/2.
+fn vc_ramp_integral(x: f32) -> f32 {
+    if (x <= 0.0) { return 0.0; }
+    if (x < 1.0) { return 0.5 * x * x; }
+    return x - 0.5;
+}
+
+fn vc_filtered_ramp(x: f32, w: f32) -> f32 {
+    if (w < 1e-3) { return clamp(x, 0.0, 1.0); }
+    let h = 0.5 * w;
+    return clamp((vc_ramp_integral(x + h) - vc_ramp_integral(x - h)) / w, 0.0, 1.0);
 }
 
 // Uniform 0..1 noise per pixel (PCG hash).
@@ -1227,7 +1275,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
         let dt_fine = clamp(t * 0.006, select(VC_FINE_MIN_LOW, VC_FINE_MIN, high), select(VC_FINE_MAX_LOW, VC_FINE_MAX, high));
         let footprint = log2(max(max(t, 1.0) * pixel_angle, select(dt_coarse, dt_fine, fine)));
         if (!fine) {
-            if (vc_density(p, cover, false, select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high), footprint) > 0.0) {
+            if (vc_density(p, cover, false, select(VC_PROBE_MARGIN_LOW, VC_PROBE_MARGIN, high), footprint, 0.0) > 0.0) {
                 // Back up one probe and walk the cloud finely from there.
                 fine = true;
                 empty_run = 0;
@@ -1238,7 +1286,9 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             continue;
         }
         let dt = dt_fine;
-        let d = vc_density(p, cover, true, 0.0, footprint);
+        // The edge filtered over the pixel, not the step: the jitter and the
+        // history already spread the step's samples along the ray.
+        let d = vc_density(p, cover, true, 0.0, footprint, max(t, 1.0) * pixel_angle);
         if (d > 0.0) {
             empty_run = 0;
             // Optical depth toward the sun: the cloud's own shadow.
@@ -1251,7 +1301,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
                 // billows shade each other; further out it would be lost in
                 // the long steps. A level coarser: the steps outgrow a pixel.
                 let with_detail = high && j < VC_LIGHT_DETAIL;
-                od = od + vc_density(lp, cover, with_detail, 0.0, footprint + 1.0) * VC_SIGMA * ls;
+                od = od + vc_density(lp, cover, with_detail, 0.0, footprint + 1.0, 0.0) * VC_SIGMA * ls;
                 lt = lt + ls;
                 ls = ls * VC_LIGHT_GROWTH;
             }
@@ -1277,7 +1327,7 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
             // bellies under them instead of lighting them all alike.
             var occ = 1.0;
             if (high) {
-                let above = vc_density(p + vec3<f32>(0.0, VC_AO_PROBE, 0.0), cover, false, 0.0, footprint + 2.0);
+                let above = vc_density(p + vec3<f32>(0.0, VC_AO_PROBE, 0.0), cover, false, 0.0, footprint + 2.0, 0.0);
                 occ = exp(-above * VC_AO);
             }
             let lum = sun_rad * sun_s * powder + ambient * mix(0.2, 1.0, h) * occ;
@@ -1418,7 +1468,7 @@ fn cloud_shadow_fs(in: VsOut) -> @location(0) vec4<f32> {
     var od = 0.0;
     for (var i = 0; i < CLOUD_SHADOW_STEPS; i = i + 1) {
         let p = start + sun_dir * ((f32(i) + 0.5) * step);
-        od = od + vc_density(p, cover, false, 0.0, footprint) * VC_SIGMA * step;
+        od = od + vc_density(p, cover, false, 0.0, footprint, 0.0) * VC_SIGMA * step;
     }
     return vec4<f32>(exp(-od), 0.0, 0.0, 1.0);
 }
