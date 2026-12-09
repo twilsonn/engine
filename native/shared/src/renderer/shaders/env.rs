@@ -859,7 +859,8 @@ struct CloudTemporal {
     prev_forward: vec4<f32>,
     // x = frame index (the march reads the same one from SkyUniforms, as it
     // binds no group 1), y = 1 when the history is usable, z = blend weight
-    // of a fresh sample, w unused.
+    // of a fresh sample while the view holds still, w = the same once the
+    // history moves (cloud_resolve_fs).
     params: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> vc_t: CloudTemporal;
@@ -1675,7 +1676,16 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     // outside let that noise straight through as flashing blocks.
     let reject = smoothstep(1.5, 3.0, m);
     let kept = mix(hist, clipped, reject);
-    return mix(kept, cur, mix(vc_t.params.z, 1.0, smoothstep(2.0, 4.0, m)));
+    // A still view takes the slow weight, so each edge pixel averages its
+    // whole sub-pixel jitter cycle and settles on its partial cover: the
+    // faster one leaves about a quarter of the edge's contrast swinging with
+    // the last few samples, which showed as a staircase along lit rims. Once
+    // the history moves (half a history pixel a frame and up), each fetch
+    // resamples it and the slow weight trailed dark smears behind clouds,
+    // so the faster one comes back.
+    let moved = length((uv - vc_ndc_to_uv(in.ndc)) * vec2<f32>(textureDimensions(vc_hist)));
+    let weight = mix(vc_t.params.z, vc_t.params.w, smoothstep(0.1, 0.5, moved));
+    return mix(kept, cur, mix(weight, 1.0, smoothstep(2.0, 4.0, m)));
 }
 
 @fragment

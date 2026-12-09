@@ -40,12 +40,19 @@ use super::Renderer;
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Distance to the cloud (m), for reprojection: f32, as it reaches 30 km.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
-/// Weight of a fresh sample in a history that agrees with its neighbourhood.
-/// Each pixel gets one every four frames, so this averages about six of them
-/// (some twenty-five frames), enough to smooth the march's jitter. The
-/// resolve raises it toward 1 where the history disagrees, which keeps that
-/// from ghosting.
-const BLEND: f32 = 0.15;
+/// Weight of a fresh sample in a history that agrees with its neighbourhood,
+/// while the view holds still. Each pixel gets one every four frames, so this
+/// averages about sixteen of them (some sixty frames): two rounds of the
+/// eight-point sub-pixel jitter, so an edge pixel settles on its partial
+/// cover. At 0.15 (about six samples) a quarter of an edge's contrast kept
+/// swinging with the last few samples: a staircase along lit rims, and most
+/// of the horizon flicker. The resolve raises it toward 1 where the history
+/// disagrees, which keeps that from ghosting.
+const BLEND: f32 = 0.0625;
+/// The same weight once the history moves on screen (a turning camera): each
+/// fetch then resamples it, and the slow weight trailed dark smears behind
+/// clouds.
+const BLEND_MOVING: f32 = 0.15;
 
 /// `CloudTemporal` in the procedural sky shader.
 #[repr(C)]
@@ -54,7 +61,8 @@ pub(super) struct CloudTemporalUniforms {
     pub(super) prev_right: [f32; 4],
     pub(super) prev_up: [f32; 4],
     pub(super) prev_forward: [f32; 4],
-    /// x = frame index, y = 1 when the history is usable, z = blend weight.
+    /// x = frame index, y = 1 when the history is usable, z = blend weight
+    /// while still, w = blend weight while the history moves.
     pub(super) params: [f32; 4],
 }
 
@@ -473,7 +481,7 @@ impl Renderer {
                 vc.frame_index(),
                 if history_valid { 1.0 } else { 0.0 },
                 BLEND,
-                0.0,
+                BLEND_MOVING,
             ],
         };
         self.queue
@@ -601,6 +609,19 @@ mod tests {
         assert!(shader_fn("cloud_resolve_fs").contains("vc_sample_history("));
         assert!(shader_fn("sky_fs").contains("vc_sample_history("));
         assert!(!shader_fn("cloud_resolve_fs").contains("textureSampleLevel(vc_hist"));
+    }
+
+    #[test]
+    fn a_still_history_averages_two_rounds_of_the_jitter() {
+        // Eight sub-pixel points, one per refresh: a weight above 1/8 leaves
+        // an edge pixel swinging with its last few samples.
+        assert!(BLEND <= 1.0 / 16.0, "still blend {BLEND} averages at least sixteen samples");
+        assert!(BLEND_MOVING > BLEND, "a moving history blends faster");
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(
+            resolve.contains("mix(vc_t.params.z, vc_t.params.w, smoothstep(0.1, 0.5, moved))"),
+            "the resolve picks the weight from how far the history moved"
+        );
     }
 
     #[test]
