@@ -70,6 +70,7 @@ declare function bloom_set_sun_shafts(strength: number, decay: number, r: number
 declare function bloom_set_auto_exposure(on: number): number;
 declare function bloom_set_camera_clip_planes(near: number, far: number): number;
 declare function bloom_set_taa_enabled(on: number): number;
+declare function bloom_set_taa_sky_only(on: number): number;
 declare function bloom_set_occlusion_culling(on: number): number;
 declare function bloom_set_render_scale(scale: number): number;
 declare function bloom_set_output_scale(scale: number): number;
@@ -696,6 +697,15 @@ export function setCameraClipPlanes(near: number, far: number): boolean {
 /** Toggle temporal anti-aliasing without changing render resolution. */
 export function setTaaEnabled(on: boolean): boolean {
   return bloom_set_taa_enabled(on ? 1 : 0) !== 0;
+}
+
+/**
+ * With TAA on, resolve only the sky and its clouds temporally: geometry is
+ * drawn unjittered and passes through TAA untouched, keeping TAA-off
+ * sharpness, while cloud edges are averaged over sub-pixel offsets.
+ */
+export function setTaaSkyOnly(on: boolean): boolean {
+  return bloom_set_taa_sky_only(on ? 1 : 0) !== 0;
 }
 
 /**

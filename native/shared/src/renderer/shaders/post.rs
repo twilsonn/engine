@@ -578,6 +578,10 @@ struct TaaParams {
     /// Previous-frame view-projection — projects world pos into
     /// history UV.
     prev_vp: mat4x4<f32>,
+    /// x = 1 when the sky writes its own velocity (the procedural sky);
+    /// y = 1 to resolve the sky only: geometry's pixels pass through
+    /// (set_taa_sky_only); zw unused.
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: TaaParams;
@@ -748,6 +752,9 @@ fn fs_main(in: VsOut) -> TaaOut {
     );
     var closest_coord = center_coord;
     var depth = textureLoad(depth_tex, center_coord, 0);
+    if (u.flags.y > 0.5 && depth < 0.9999) {
+        return taa_passthrough(in.uv, depth);
+    }
     for (var i = 0; i < 4; i = i + 1) {
         let coord = clamp(center_coord + cross_offset(i), vec2<i32>(0), depth_max_coord);
         let candidate_depth = textureLoad(depth_tex, coord, 0);
@@ -815,13 +822,25 @@ fn fs_main(in: VsOut) -> TaaOut {
         // chroma in forever (uniform green/red sky tint). The sky is at
         // infinity, so reproject the view DIRECTION instead: exact under
         // camera rotation, translation-invariant by definition.
-        let dir = world_h.xyz; // w ~ 0 at the far plane: xyz IS the direction
-        let prev_clip = u.prev_vp * vec4<f32>(dir, 0.0);
-        if (prev_clip.w > 0.00001) {
-            let prev_ndc = prev_clip.xyz / prev_clip.w;
-            prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 1.0 - (prev_ndc.y * 0.5 + 0.5));
+        //
+        // The procedural sky writes that reprojection as its velocity, in
+        // geometry's jitter-cancelled convention (env.rs vc_sky_velocity),
+        // so it is read like geometry's. Reprojecting here through the
+        // jittered matrices moved a still sky's history by the change in
+        // jitter every frame: it wobbled and blurred under TAA. The HDRI
+        // sky writes no velocity and still reprojects its direction.
+        let sky_vel = textureLoad(velocity_tex, center_coord, 0).rg;
+        if (u.flags.x > 0.5) {
+            prev_uv = vec2<f32>(in.uv.x - sky_vel.x, in.uv.y + sky_vel.y);
         } else {
-            prev_uv = in.uv;
+            let dir = world_h.xyz; // w ~ 0 at the far plane: xyz IS the direction
+            let prev_clip = u.prev_vp * vec4<f32>(dir, 0.0);
+            if (prev_clip.w > 0.00001) {
+                let prev_ndc = prev_clip.xyz / prev_clip.w;
+                prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 1.0 - (prev_ndc.y * 0.5 + 0.5));
+            } else {
+                prev_uv = in.uv;
+            }
         }
         expected_prev_depth = 10000.0;
     } else {
@@ -1312,6 +1331,20 @@ fn fs_main(in: VsOut) -> TaaOut {
     );
 }
 
+// Sky-only TAA (set_taa_sky_only): a geometry pixel leaves as rendered,
+// unjittered, with its depth key, so the next frame's history matches it and
+// a sky pixel uncovered beside it is rejected as a disocclusion.
+fn taa_passthrough(uv: vec2<f32>, depth: f32) -> TaaOut {
+    let dims = vec2<i32>(textureDimensions(composed_tex));
+    let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    let world_h = u.inv_vp * vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
+    let key = select(depth, 1.0 / max(abs(world_h.w), 0.000001), u.params.w > 0.0);
+    return TaaOut(
+        textureLoad(composed_tex, coord, 0),
+        vec2<f32>(key, pack_temporal_history(0.0, 0.0, 0.0)),
+    );
+}
+
 // The fast TAA (set_taa_fast; the mobile default), for TAA resolving at its
 // input's resolution: the current pixel as rendered, history clamped to the
 // variance of the pixel and its 4-neighbour cross in YCoCg, one bilinear
@@ -1330,6 +1363,9 @@ fn fs_main_fast(in: VsOut) -> TaaOut {
 
     var closest_coord = coord;
     var depth = textureLoad(depth_tex, coord, 0);
+    if (u.flags.y > 0.5 && depth < 0.9999) {
+        return taa_passthrough(in.uv, depth);
+    }
     var m1 = rgb_to_ycocg(current_sample.rgb);
     var m2 = m1 * m1;
     for (var i = 0; i < 4; i = i + 1) {
@@ -1356,7 +1392,7 @@ fn fs_main_fast(in: VsOut) -> TaaOut {
     );
     let vel = textureLoad(velocity_tex, closest_coord, 0).rg;
     var prev_uv = vec2<f32>(in.uv.x - vel.x, in.uv.y + vel.y);
-    if (depth >= 0.9999) {
+    if (depth >= 0.9999 && u.flags.x < 0.5) {
         let prev_clip = u.prev_vp * vec4<f32>(world_h.xyz, 0.0);
         prev_uv = in.uv;
         if (prev_clip.w > 0.00001) {

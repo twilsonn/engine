@@ -630,7 +630,9 @@ pub(super) struct SkyUniforms {
     pub(super) displace: [f32; 4],
     /// xy = the span of the cloud band (fractions of its height, 0 = base)
     /// where the weather's LUT strip has any layer (`cloud_maps::active_band`;
-    /// empty when x > y); zw unused.
+    /// empty when x > y); zw = this frame's TAA projection jitter in NDC
+    /// (0 with TAA off), which the sky pass applies to its rays as geometry
+    /// gets it from its projection.
     pub(super) weather: [f32; 4],
 }
 
@@ -1292,6 +1294,10 @@ pub(super) struct TaaParams {
     pub(super) params: [f32; 4],
     pub(super) inv_vp: [[f32; 4]; 4],
     pub(super) prev_vp: [[f32; 4]; 4],
+    /// x = 1 when the sky writes its own velocity (the procedural sky),
+    /// which TAA then reprojects sky pixels by; y = 1 to resolve the sky
+    /// only (`set_taa_sky_only`): geometry passes through; zw unused.
+    pub(super) flags: [f32; 4],
 }
 
 #[repr(C)]

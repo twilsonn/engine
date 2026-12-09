@@ -61,6 +61,12 @@ fn fs_diagnostics(in: VsOut) -> TaaDiagnosticOut {"#
         _ => panic!("invalid TAA diagnostic batch {batch}"),
     };
     let source = source.replacen(signature, diagnostic_signature, 1);
+    // Sky-only TAA's early return hands geometry back as a TaaOut, which the
+    // diagnostic entry point does not return: the diagnostics show the full
+    // path for every pixel.
+    let passthrough = "    if (u.flags.y > 0.5 && depth < 0.9999) {\n        return taa_passthrough(in.uv, depth);\n    }\n";
+    assert!(source.contains(passthrough), "TAA sky-only passthrough changed; diagnostics must follow it");
+    let source = source.replacen(passthrough, "", 1);
     assert!(
         source.contains("fn fs_diagnostics"),
         "TAA entry point changed; diagnostics must follow it"

@@ -200,6 +200,11 @@ pub fn bloom_set_taa_enabled(on: f64) -> f64 {
     1.0
 }
 #[wasm_bindgen]
+pub fn bloom_set_taa_sky_only(on: f64) -> f64 {
+    engine().renderer.set_taa_sky_only(on != 0.0);
+    1.0
+}
+#[wasm_bindgen]
 pub fn bloom_reset_temporal_history() -> f64 {
     engine().renderer.reset_temporal_history();
     1.0

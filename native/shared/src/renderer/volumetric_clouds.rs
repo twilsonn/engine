@@ -4,15 +4,17 @@
 //! 720p and left a fine grain from the per-pixel step jitter. Instead, before
 //! the scene pass:
 //!
-//! 1. `cloud_march` marches one pixel of each 2x2 block of a half-resolution
+//! 1. `cloud_march` marches one pixel of each 4x4 block of a full-resolution
 //!    history, a different one each frame: 1/16 of the screen's pixels per
 //!    frame, with a jitter that also changes every frame. Marching the whole
-//!    half-resolution target took 2.3 ms of GPU at 1080p.
-//! 2. `cloud_resolve` updates the history (ping-pong, half resolution): each
+//!    half-resolution target took 2.3 ms of GPU at 1080p. A half-resolution
+//!    history, refreshed in 2x2 blocks at the same cost, capped every cloud
+//!    edge at a 2-pixel step.
+//! 2. `cloud_resolve` updates the history (ping-pong, full resolution): each
 //!    pixel fetches (bicubic) where its cloud was last frame and compares it
 //!    with a box around this frame's samples nearby, in a tonemapped YCoCg
 //!    space. The freshly marched pixel blends its new sample in; the other
-//!    three keep their history unless it lies well outside the box. The
+//!    fifteen keep their history unless it lies well outside the box. The
 //!    grain averages out over a few updates of each pixel.
 //!
 //!    Two earlier choices made the clouds flicker and smear. Clamping the
@@ -41,18 +43,20 @@ const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Distance to the cloud (m), for reprojection: f32, as it reaches 30 km.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// Weight of a fresh sample in a history that agrees with its neighbourhood,
-/// while the view holds still. Each pixel gets one every four frames, so this
-/// averages about sixteen of them (some sixty frames): two rounds of the
-/// eight-point sub-pixel jitter, so an edge pixel settles on its partial
-/// cover. At 0.15 (about six samples) a quarter of an edge's contrast kept
-/// swinging with the last few samples: a staircase along lit rims, and most
-/// of the horizon flicker. The resolve raises it toward 1 where the history
-/// disagrees, which keeps that from ghosting.
-const BLEND: f32 = 0.0625;
+/// while the view holds still. Each pixel gets one every sixteen frames, so
+/// this averages about eight of them (some 130 frames): one round of the
+/// eight-point sub-pixel jitter, so an edge pixel settles near its partial
+/// cover. At 0.15 with a half-resolution history (about six samples) a
+/// quarter of a 2-pixel edge's contrast kept swinging with the last few
+/// samples: a staircase along lit rims, and most of the horizon flicker. A
+/// slower weight would take seconds to settle at one refresh in sixteen
+/// frames. The resolve raises it toward 1 where the history disagrees, which
+/// keeps that from ghosting.
+const BLEND: f32 = 0.125;
 /// The same weight once the history moves on screen (a turning camera): each
 /// fetch then resamples it, and the slow weight trailed dark smears behind
 /// clouds.
-const BLEND_MOVING: f32 = 0.15;
+const BLEND_MOVING: f32 = 0.3;
 
 /// `CloudTemporal` in the procedural sky shader.
 #[repr(C)]
@@ -191,10 +195,11 @@ pub(super) fn quality_uniform(level: f32) -> [f32; 4] {
     [if high { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]
 }
 
-/// The history's size for a `w` x `h` render: about half, and even, so the
-/// march target (half of it) covers exactly the same screen as the history.
-pub(super) fn half_size(w: u32, h: u32) -> (u32, u32) {
-    (w.div_ceil(4).max(1) * 2, h.div_ceil(4).max(1) * 2)
+/// The history's size for a `w` x `h` render: the render's, rounded up to a
+/// multiple of four, so the march target (a quarter of it) covers exactly
+/// the same screen as the history.
+pub(super) fn history_size(w: u32, h: u32) -> (u32, u32) {
+    (w.div_ceil(4).max(1) * 4, h.div_ceil(4).max(1) * 4)
 }
 
 impl VolumetricClouds {
@@ -357,7 +362,7 @@ impl VolumetricClouds {
                 view_formats: &[],
             })
         };
-        let march_size = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+        let march_size = ((size.0 / 4).max(1), (size.1 / 4).max(1));
         let raw = make("cloud_march_color", COLOR_FORMAT, march_size);
         let raw_depth = make("cloud_march_depth", DEPTH_FORMAT, march_size);
         let history = [
@@ -453,7 +458,7 @@ impl Renderer {
     ) {
         let on = self.volumetric_clouds[0] > 0.5;
         let (pw, ph) = self.pipeline_size();
-        let size = if on { half_size(pw, ph) } else { (1, 1) };
+        let size = if on { history_size(pw, ph) } else { (1, 1) };
         let device = self.device.clone();
         self.volumetric.ensure_targets(&device, size);
         if !on {
@@ -584,11 +589,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_size_is_even_and_never_zero() {
-        assert_eq!(half_size(1920, 1080), (960, 540));
-        assert_eq!(half_size(1281, 721), (642, 362));
-        assert_eq!(half_size(1, 1), (2, 2));
-        assert_eq!(half_size(0, 0), (2, 2));
+    fn history_size_is_a_multiple_of_four_and_never_zero() {
+        assert_eq!(history_size(1920, 1080), (1920, 1080));
+        assert_eq!(history_size(1281, 721), (1284, 724));
+        assert_eq!(history_size(1, 1), (4, 4));
+        assert_eq!(history_size(0, 0), (4, 4));
     }
 
     /// The body of WGSL function `name` in the procedural sky shader.
@@ -612,15 +617,41 @@ mod tests {
     }
 
     #[test]
-    fn a_still_history_averages_two_rounds_of_the_jitter() {
+    fn a_still_history_averages_a_round_of_the_jitter() {
         // Eight sub-pixel points, one per refresh: a weight above 1/8 leaves
         // an edge pixel swinging with its last few samples.
-        assert!(BLEND <= 1.0 / 16.0, "still blend {BLEND} averages at least sixteen samples");
+        assert!(BLEND <= 1.0 / 8.0, "still blend {BLEND} averages at least eight samples");
         assert!(BLEND_MOVING > BLEND, "a moving history blends faster");
         let resolve = shader_fn("cloud_resolve_fs");
         assert!(
             resolve.contains("mix(vc_t.params.z, vc_t.params.w, smoothstep(0.1, 0.5, moved))"),
             "the resolve picks the weight from how far the history moved"
+        );
+    }
+
+    #[test]
+    fn the_march_refreshes_one_history_pixel_in_sixteen() {
+        let march = shader_fn("cloud_march_fs");
+        assert!(march.contains("vc_block_offset(u.intensity.w)) - 1.5"), "centred in a 4x4 block");
+        assert!(march.contains("* 0.25;"), "a history pixel is a quarter of a march pixel");
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(resolve.contains("let block_px = px / 4;"));
+        assert!(resolve.contains("all((px & vec2<i32>(3)) == offset)"));
+        assert!(shader_fn("vc_block_offset").contains("order[u32(frame) & 15u]"));
+    }
+
+    #[test]
+    fn the_sky_is_jittered_and_writes_its_own_motion() {
+        let sky = shader_fn("sky_fs");
+        assert!(sky.contains("let ndc = in.ndc + u.weather.zw;"), "the sky takes the TAA jitter");
+        assert!(sky.contains("vc_sample_history(vc_ndc_to_uv(ndc))"), "and so do its clouds");
+        assert!(sky.contains("out.velocity = vc_sky_velocity(in.ndc);"));
+        let taa = super::super::shaders::TAA_SHADER_WGSL;
+        assert!(taa.contains("if (u.flags.x > 0.5) {"), "TAA reprojects the sky by its velocity");
+        assert_eq!(
+            taa.matches("if (u.flags.y > 0.5 && depth < 0.9999) {").count(),
+            2,
+            "both TAA entry points pass geometry through in sky-only mode"
         );
     }
 

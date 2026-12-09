@@ -906,6 +906,12 @@ impl Renderer {
                 // cameras, rejecting every history sample on the next frame.
                 inv_vp: mat4_transpose(self.current_inv_vp_matrix),
                 prev_vp: self.prev_vp_matrix,
+                flags: [
+                    if self.procedural_sky_enabled { 1.0 } else { 0.0 },
+                    if self.taa_sky_only { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
             };
             self.queue
                 .write_buffer(&self.taa_uniform_buffer, 0, bytemuck::bytes_of(&tp));

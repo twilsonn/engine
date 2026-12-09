@@ -907,6 +907,11 @@ pub struct Renderer {
     prev_view_matrix: [[f32; 4]; 4],
     /// Current frame's TAA jitter as NDC offsets (0,0 when TAA off).
     current_jitter_ndc: [f32; 2],
+    /// The jitter the procedural sky applies to its rays: the projection's
+    /// (`current_jitter_ndc`), or under `taa_sky_only` the sky's alone.
+    sky_jitter_ndc: [f32; 2],
+    /// TAA for the sky only (`set_taa_sky_only`).
+    taa_sky_only: bool,
     /// The composed velocity-reference VP for this frame — what all
     /// prev_mvp compositions must use so jitter cancels in the
     /// shader's (curr_ndc - prev_ndc).
@@ -8421,6 +8426,8 @@ impl Renderer {
             prev_proj_matrix_unjittered: IDENTITY_MAT4,
             prev_view_matrix: IDENTITY_MAT4,
             current_jitter_ndc: [0.0, 0.0],
+            sky_jitter_ndc: [0.0, 0.0],
+            taa_sky_only: false,
             velocity_ref_vp: IDENTITY_MAT4,
             temporal_camera_cut_pending: false,
             temporal_camera_cut_active: false,
@@ -9588,6 +9595,20 @@ impl Renderer {
             self.camera_near = near;
             self.camera_far = far;
             self.taa_history_valid = false;
+        }
+    }
+
+    /// With TAA on, resolve only the sky (and the clouds in it) temporally:
+    /// geometry is drawn unjittered and passes through TAA untouched, so it
+    /// keeps TAA-off sharpness while the clouds' edges are averaged over
+    /// sub-pixel offsets. Has no effect while TAA is off.
+    pub fn set_taa_sky_only(&mut self, sky_only: bool) {
+        if sky_only != self.taa_sky_only {
+            self.taa_sky_only = sky_only;
+            self.taa_current_idx = 0;
+            self.taa_frame_index = 0;
+            self.taa_history_valid = false;
+            self.taa_history_written = false;
         }
     }
 
@@ -12125,7 +12146,7 @@ impl Renderer {
             ],
             weather: {
                 let [lo, hi] = self.cloud_maps.active_band();
-                [lo, hi, 0.0, 0.0]
+                [lo, hi, self.sky_jitter_ndc[0], self.sky_jitter_ndc[1]]
             },
         };
         self.queue
@@ -14230,11 +14251,21 @@ impl Renderer {
             // proj is column-major; column 2 row 0/1 are the
             // perspective / Z-coupling slots. Adding a constant NDC
             // offset there shifts the whole frustum by jitter px.
-            proj[2][0] += (jx * 2.0) / render_w;
-            proj[2][1] += (jy * 2.0) / render_h;
-            self.current_jitter_ndc = [(jx * 2.0) / render_w, (jy * 2.0) / render_h];
+            let jitter = [(jx * 2.0) / render_w, (jy * 2.0) / render_h];
+            // Sky-only TAA leaves geometry unjittered (and its velocity
+            // jitter-free): only the sky takes the offset, and TAA passes
+            // geometry's pixels through.
+            if !self.taa_sky_only {
+                proj[2][0] += jitter[0];
+                proj[2][1] += jitter[1];
+                self.current_jitter_ndc = jitter;
+            } else {
+                self.current_jitter_ndc = [0.0, 0.0];
+            }
+            self.sky_jitter_ndc = jitter;
         } else {
             self.current_jitter_ndc = [0.0, 0.0];
+            self.sky_jitter_ndc = [0.0, 0.0];
         }
 
         let view = mat4_look_at(

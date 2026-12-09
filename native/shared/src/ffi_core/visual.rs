@@ -587,6 +587,14 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_taa_sky_only
+        #[no_mangle]
+        pub extern "C" fn bloom_set_taa_sky_only(on: f64) -> f64 {
+            $crate::ffi::guard_applied("bloom_set_taa_sky_only", move || {
+                engine().renderer.set_taa_sky_only(on != 0.0);
+            })
+        }
+
         // bloom_set_render_scale  [source: macos]
         #[no_mangle]
         pub extern "C" fn bloom_set_render_scale(scale: f64) -> f64 {

@@ -489,6 +489,9 @@
 #[no_mangle] pub extern "C" fn bloom_set_taa_enabled(_p0: f64) -> f64 {
     0.0
 }
+#[no_mangle] pub extern "C" fn bloom_set_taa_sky_only(_p0: f64) -> f64 {
+    0.0
+}
 #[no_mangle] pub extern "C" fn bloom_set_occlusion_culling(_p0: f64) -> f64 {
     0.0
 }
