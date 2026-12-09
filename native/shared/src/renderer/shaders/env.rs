@@ -240,8 +240,12 @@ mod tests {
             PROCEDURAL_SKY_SHADER_WGSL.contains("@group(0) @binding(12) var cloud_blue_noise_tex: texture_2d<f32>;"),
             "procedural sky declares the blue noise at binding 12"
         );
-        assert!(body.contains("textureLoad(cloud_blue_noise_tex"), "the ray offset reads the blue noise");
-        assert!(body.contains("let jitter = fract(bn + u.intensity.w * 0.618034);"), "stepped per frame by the golden ratio");
+        assert!(body.contains("vc_blue_noise(q)"), "the ray offset reads the blue noise");
+        assert!(
+            PROCEDURAL_SKY_SHADER_WGSL.contains("textureLoad(cloud_blue_noise_tex, vec2<u32>(px) % vec2<u32>(VC_BLUE_NOISE_SIZE), 0).r"),
+            "tiled at its baked size"
+        );
+        assert!(body.contains("let jitter = fract(bn.x + f * 0.618034);"), "stepped per frame by the golden ratio");
         assert!(
             !body.contains("fract(vc_pixel_noise(vec2<u32>(in.clip_pos.xy)) + u.intensity.w"),
             "the ray offset no longer comes from the white-noise hash"
@@ -869,7 +873,7 @@ struct SunUniforms {
 // A tile of blue noise for the march's ray offsets (renderer/cloud_noise.rs).
 @group(0) @binding(12) var cloud_blue_noise_tex: texture_2d<f32>;
 
-// The volumetric clouds are marched at quarter resolution (`cloud_march_fs`),
+// The volumetric clouds are marched in a checkerboard at quarter resolution (`cloud_march_fs`),
 // blended with the reprojected last frames (`cloud_resolve_fs`) and sampled
 // by the sky (`sky_fs`). See renderer/volumetric_clouds.rs.
 struct CloudTemporal {
@@ -891,22 +895,29 @@ struct CloudTemporal {
 // it through (post.rs TAA_CLOUD_CLEAR, the same value), so sky_fs draws it
 // unjittered.
 const VC_TAA_CLEAR: f32 = 0.99;
-// This frame's march, a sixteenth of the history's pixels (one of each 4x4):
-// rgb = light scattered toward the camera, a = transmittance of the sky
-// behind, haze and the far fade already folded in.
+// This frame's march, half the history's pixels (a checkerboard,
+// vc_checker_px): rgb = light scattered toward the camera, a = transmittance
+// of the sky behind, haze and the far fade already folded in.
 @group(1) @binding(1) var vc_raw: texture_2d<f32>;
 // Transmittance-weighted distance to the cloud (m), 0 where there is none.
 @group(1) @binding(2) var vc_raw_depth: texture_2d<f32>;
-// Resolved clouds: last frame's while resolving, this frame's in the sky.
+// Resolved clouds at quarter resolution (W/2 x H/2): last frame's while
+// resolving, this frame's in the sky, which upscales them (vc_upscale).
 @group(1) @binding(3) var vc_hist: texture_2d<f32>;
 @group(1) @binding(4) var vc_samp: sampler;
 // How many fresh samples each history pixel holds (cloud_resolve_fs): last
 // frame's while resolving.
 @group(1) @binding(5) var vc_conf: texture_2d<f32>;
+// The distance to each history pixel's cloud (m, 0 = none), written beside
+// it: the resolve's box and the sky's upscale only mix pixels at a similar
+// distance (vc_same_layer), so a near cloud (a plane in the layer) never
+// blends into a far one behind it.
+@group(1) @binding(6) var vc_hist_depth: texture_2d<f32>;
 
 struct VcResolveOut {
     @location(0) color: vec4<f32>,
     @location(1) conf: f32,
+    @location(2) depth: f32,
 };
 
 const PI: f32 = 3.14159265;
@@ -1034,6 +1045,19 @@ const VC_MAX_SPAN: f32 = 4000.0;   // longest stretch of slab one ray marches: n
                                    // a longer one gets steps too coarse for the shapes
 const VC_FADE: f32 = 12000.0;      // distance haze over the clouds (until aerial perspective):
                                    // gaussian, 0.94 left at 3 km, 0.64 at 8, 0.21 at 15
+// A still view keeps a history this many times further outside the box than
+// a moving one (cloud_resolve_fs).
+const VC_TOL_STILL: f32 = 4.0;
+// The part of its history pixel a ray's point is spread over: one screen
+// pixel (half a history pixel), as the upscale's bilinear blend already
+// fills in between history pixels. Over the whole history pixel the two
+// blurs stacked.
+const VC_SUBPIXEL_SPREAD: f32 = 0.5;
+// Rays that enter the band beyond this (m) march from a still offset.
+const VC_STILL_JITTER_FROM: f32 = 15000.0;
+// Two cloud distances further apart than this many octaves are different
+// layers of cloud (vc_same_layer): 0.5 is a ratio of 1.41.
+const VC_LAYER_SPREAD: f32 = 0.5;
 const VC_SUN: f32 = 4.8;           // sunlight on the clouds, relative to the flat deck's lit white
 // The noise textures' frequencies (tiles per cloud, 1/cloud.z metres) and
 // sizes (renderer/cloud_noise.rs): together the metres per texel, from which
@@ -1254,8 +1278,11 @@ struct VcResult {
 // March the slab along `dir` from `cam`, wherever the camera is: below it,
 // inside it or above it. `pixel_angle` is the width of the pixel the result
 // lands in, in radians: with the distance it gives each sample's footprint.
+// `jitter` offsets the first step (0..1 of one); `still_jitter` replaces it
+// for rays that enter the band beyond VC_STILL_JITTER_FROM.
 fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
-            sun_rad: vec3<f32>, ambient: vec3<f32>, jitter: f32, pixel_angle: f32) -> VcResult {
+            sun_rad: vec3<f32>, ambient: vec3<f32>, jitter: f32, still_jitter: f32,
+            pixel_angle: f32) -> VcResult {
     var res: VcResult;
     res.scattered = vec3<f32>(0.0);
     res.transmittance = 1.0;
@@ -1292,7 +1319,12 @@ fn vc_march(cam: vec3<f32>, dir: vec3<f32>, sun_dir: vec3<f32>, cover: f32,
     // from frame to frame swung a sunlit rim's brightness several-fold. The
     // history could not average that out: it flickered (most of the frame-
     // to-frame change on screen), and its grain hid the clouds' shading.
-    var t = t0 + dt_coarse * jitter;
+    // Far rays keep a still offset (Nubis 2023): a distant cloud is a few
+    // history pixels whose steps are long, and a new offset every frame
+    // swung each of them more than the history's box could tell from a
+    // real change. Held, the offset's banding is a fixed per-pixel pattern
+    // the blue noise has already broken up, and the history keeps it steady.
+    var t = t0 + dt_coarse * select(jitter, still_jitter, t0 > VC_STILL_JITTER_FROM);
     var fine = false;
     var empty_run = 0;
     var weight = 0.0;
@@ -1427,39 +1459,26 @@ fn vc_ndc_to_uv(ndc: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 }
 
-// Which pixel of each 4x4 block of the history the march renders on frame
-// `frame`: all sixteen every sixteen frames, in Bayer order, so each frame's
-// pixels are spread evenly over the block and consecutive frames land far
-// apart.
-fn vc_block_offset(frame: f32) -> vec2<i32> {
-    var order = array<vec2<i32>, 16>(
-        vec2<i32>(0, 0), vec2<i32>(2, 2), vec2<i32>(2, 0), vec2<i32>(0, 2),
-        vec2<i32>(1, 1), vec2<i32>(3, 3), vec2<i32>(3, 1), vec2<i32>(1, 3),
-        vec2<i32>(1, 0), vec2<i32>(3, 2), vec2<i32>(3, 0), vec2<i32>(1, 2),
-        vec2<i32>(0, 1), vec2<i32>(2, 3), vec2<i32>(2, 1), vec2<i32>(0, 3));
-    return order[u32(frame) & 15u];
+// Which history pixel march texel `m` renders on frame `frame`: one of each
+// pair along a row, the other one the next frame, offset row by row, a
+// checkerboard that covers every history pixel once every two frames (RDR2
+// slide 51). The old scheme marched one pixel of each 4x4 block of a
+// full-resolution history a frame: each pixel was fresh only every sixteen
+// frames, and fifteen in sixteen of the screen were history or a stretch of
+// samples 4 pixels apart (blocky edges, trails, flicker).
+fn vc_checker_px(m: vec2<i32>, frame: f32) -> vec2<i32> {
+    let f = i32(frame);
+    return vec2<i32>(m.x * 2 + ((m.y + f) & 1), m.y);
 }
 
-// Where within its history pixel the march samples on frame `frame`, in
-// history pixels from the centre (x right, y down): an 8-point Halton (2, 3)
-// pattern, one point per refresh of the pixel (every sixteen frames), entered
-// at a different point (`start`) by each pixel. Always sampling the centre
-// made every pixel all cloud or all sky, so edges were a 2-pixel staircase
-// the blend could not smooth; spread over the pixel, the blended samples see
-// partial cover at an edge and anti-alias it. One point for the whole screen
-// biased the rows refreshed on different frames differently: horizontal
-// streaks through thin cloud.
-fn vc_subpixel_jitter(frame: f32, start: u32) -> vec2<f32> {
-    let n = (((u32(frame) >> 4u) + start) & 7u) + 1u;
-    var h = vec2<f32>(0.0);
-    var f = vec2<f32>(0.5, 1.0 / 3.0);
-    var i = vec2<u32>(n, n);
-    for (var k = 0; k < 4; k = k + 1) {
-        h = h + f * vec2<f32>(i % vec2<u32>(2u, 3u));
-        i = i / vec2<u32>(2u, 3u);
-        f = f / vec2<f32>(2.0, 3.0);
-    }
-    return h - 0.5;
+// History pixel `px` was marched on frame `frame` (vc_checker_px).
+fn vc_fresh(px: vec2<i32>, frame: f32) -> bool {
+    return ((px.x + px.y + i32(frame)) & 1) == 0;
+}
+
+// The blue-noise tile at a history pixel (wrapping).
+fn vc_blue_noise(px: vec2<i32>) -> f32 {
+    return textureLoad(cloud_blue_noise_tex, vec2<u32>(px) % vec2<u32>(VC_BLUE_NOISE_SIZE), 0).r;
 }
 
 // --- Cloud shadow map ----------------------------------------------------------
@@ -1511,16 +1530,15 @@ struct CloudMarchOut {
 // The most rays a reference pixel takes (volumetric_clouds::MAX_REFERENCE_RAYS).
 const VC_MAX_REFERENCE_RAYS: u32 = 64u;
 
-// Before the scene pass: march the volume for one history pixel of each 4x4
-// block (this target is a quarter of the history's size), the one
-// `vc_block_offset` picks this frame. For the converged reference
+// Before the scene pass: march the volume for half the history's pixels, a
+// checkerboard (this target is half the history's width; vc_checker_px).
+// For the converged reference
 // (u.quality.w rays) the target is the history's size and every pixel takes
 // that many rays spread over it, averaged: no history, nothing left to
 // converge, so the normal march can be measured against it.
 @fragment
 fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
     let sun_dir = normalize(sun_u.sun.xyz);
-    let bn = textureLoad(cloud_blue_noise_tex, vec2<u32>(in.clip_pos.xy) % vec2<u32>(VC_BLUE_NOISE_SIZE), 0).r;
     // One pixel here in NDC (y falls as the row rises, so dpdy is negative,
     // as a step down the rows should be).
     let pixel_ndc = vec2<f32>(dpdx(in.ndc.x), dpdy(in.ndc.y));
@@ -1529,6 +1547,7 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
         // `right` is scaled by tan(fovx/2), so NDC times its length is the
         // angle: a whole pixel, as each ray covers one.
         let pixel_angle = abs(pixel_ndc.x) * length(u.right.xyz);
+        let bn = vc_blue_noise(vec2<i32>(in.clip_pos.xy));
         var color = vec4<f32>(0.0);
         var depth = 0.0;
         var hits = 0.0;
@@ -1546,7 +1565,8 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
             }
             let ndc = in.ndc + (h - 0.5) * pixel_ndc;
             let dir = normalize(u.forward.xyz + ndc.x * u.right.xyz + ndc.y * u.up.xyz);
-            let ray = vc_march_ray(dir, sun_dir, fract(bn + f32(i) * 0.618034), pixel_angle);
+            let jit = fract(bn + f32(i) * 0.618034);
+            let ray = vc_march_ray(dir, sun_dir, jit, jit, pixel_angle);
             color = color + ray.color;
             if (ray.depth > 0.0) {
                 depth = depth + ray.depth;
@@ -1558,33 +1578,32 @@ fn cloud_march_fs(in: VsOut) -> CloudMarchOut {
         out.depth = select(0.0, depth / max(hits, 1.0), hits > 0.0);
         return out;
     }
-    // This pixel's centre sits in the middle of its sixteen history pixels;
-    // move to the centre of the chosen one. A history pixel is a quarter of
-    // one here.
-    let start = u32(vc_pixel_noise(vec2<u32>(in.clip_pos.xy) + vec2<u32>(7919u, 104729u)) * 8.0);
-    let o = vec2<f32>(vc_block_offset(u.intensity.w)) - 1.5 + vc_subpixel_jitter(u.intensity.w, start);
-    let ndc = in.ndc + o * pixel_ndc * 0.25;
+    // The history pixel this texel marches this frame (half of them, a
+    // checkerboard). A texel here is two history pixels wide and one high.
+    let q = vc_checker_px(vec2<i32>(in.clip_pos.xy), u.intensity.w);
+    let qpx = vec2<f32>(abs(pixel_ndc.x) * 0.5, pixel_ndc.y);
+    // Each ray takes its own point in its pixel and its own start offset
+    // along the march, fresh every frame (RDR2 slide 51): blue noise, so
+    // the box the resolve builds from neighbouring pixels spans the whole
+    // range of offsets instead of clumps of similar ones, stepped each frame
+    // by a low-discrepancy sequence (golden ratio; R2 for the 2D point) so
+    // a pixel's successive rays spread evenly. White noise from a hash
+    // clumped into speckle; interleaved gradient noise hatched the edges.
+    let f = u.intensity.w;
+    let bn = vec3<f32>(vc_blue_noise(q), vc_blue_noise(q + vec2<i32>(23, 41)), vc_blue_noise(q + vec2<i32>(47, 13)));
+    let jitter = fract(bn.x + f * 0.618034);
+    let sub = (fract(bn.yz + f * vec2<f32>(0.7548777, 0.5698403)) - 0.5) * VC_SUBPIXEL_SPREAD;
+    let ndc = vec2<f32>(-1.0, 1.0) + (vec2<f32>(q) + 0.5 + sub) * qpx;
     let dir = normalize(u.forward.xyz + ndc.x * u.right.xyz + ndc.y * u.up.xyz);
-    // A per-pixel start offset that turns the step banding into grain, which
-    // the resolve then averages away over frames. Blue noise (RDR2 slide
-    // 51): white noise from an integer hash let neighbouring pixels draw
-    // similar offsets by chance, and the history's 3x3 neighbourhood kept
-    // those clumps as speckle; blue noise spreads every neighbourhood over
-    // 0..1. Interleaved gradient noise left a diagonal hatch on every cloud
-    // edge, and fract(sin(dot(...))) loses so much precision at pixel
-    // coordinates that it barely changed down a column, striping the
-    // clouds. A golden-ratio step per frame gives each pixel a different,
-    // evenly spread offset every frame.
-    let jitter = fract(bn + u.intensity.w * 0.618034);
-    // A history pixel (the march fills each over frames) is a quarter of
-    // one here; `right` is scaled by tan(fovx/2), so NDC times its length is the
-    // angle.
-    let pixel_angle = abs(pixel_ndc.x) * 0.25 * length(u.right.xyz);
-    return vc_march_ray(dir, sun_dir, jitter, pixel_angle);
+    // A screen pixel, half a history pixel: the edges and the detail are
+    // filtered for the screen they end up on, as the reference's are.
+    // `right` is scaled by tan(fovx/2), so NDC times its length is the angle.
+    let pixel_angle = qpx.x * 0.5 * length(u.right.xyz);
+    return vc_march_ray(dir, sun_dir, jitter, bn.x, pixel_angle);
 }
 
 // One ray of the march toward `dir`, the far fade and haze folded in.
-fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, pixel_angle: f32) -> CloudMarchOut {
+fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, still_jitter: f32, pixel_angle: f32) -> CloudMarchOut {
     let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
     let cover = u.intensity.z;
     let terms = cloud_terms(sun_dir);
@@ -1592,7 +1611,7 @@ fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, pixel_angle: f3
     // than the flat deck's grey (reference photos put blue/red near 1.2).
     let ambient = terms.shade * vec3<f32>(0.9, 0.97, 1.12);
     let vc = vc_march(cam, dir, sun_dir, cover, terms.sun_col * terms.daylight * VC_SUN, ambient, jitter,
-        pixel_angle);
+        still_jitter, pixel_angle);
     // Far cloud fades into what lies beyond it: the sky under fair weather,
     // the deck's own grey under a closing one, so an overcast reaches the
     // horizon instead of leaving a strip of blue below it. Both fades are
@@ -1627,52 +1646,44 @@ fn vc_march_ray(dir: vec3<f32>, sun_dir: vec3<f32>, jitter: f32, pixel_angle: f3
     return out;
 }
 
-// Bicubic (Catmull-Rom) fetch from five bilinear taps (Jimenez, Karis). The
-// history is re-read at a fractional position every frame for some twenty
-// frames: a bilinear fetch blurs a little each time and the blurs compound
-// into a smear whenever the camera moves; Catmull-Rom keeps it sharp. Its
-// negative lobes can ring below zero: the result is clamped, and alpha
-// (a transmittance) kept within 0..1.
-fn vc_sample_catmull_rom(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(tex));
-    let sp = uv * size;
-    let tc = floor(sp - 0.5) + 0.5;
-    let f = sp - tc;
-    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    let w3 = f * f * (-0.5 + 0.5 * f);
-    let w12 = w1 + w2;
-    let t0 = (tc - 1.0) / size;
-    let t3 = (tc + 2.0) / size;
-    let t12 = (tc + w2 / w12) / size;
-    var r = textureSampleLevel(tex, vc_samp, vec2<f32>(t12.x, t0.y), 0.0) * (w12.x * w0.y);
-    r = r + textureSampleLevel(tex, vc_samp, vec2<f32>(t0.x, t12.y), 0.0) * (w0.x * w12.y);
-    r = r + textureSampleLevel(tex, vc_samp, t12, 0.0) * (w12.x * w12.y);
-    r = r + textureSampleLevel(tex, vc_samp, vec2<f32>(t3.x, t12.y), 0.0) * (w3.x * w12.y);
-    r = r + textureSampleLevel(tex, vc_samp, vec2<f32>(t12.x, t3.y), 0.0) * (w12.x * w3.y);
-    let wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    let c = r / wsum;
-    return vec4<f32>(max(c.rgb, vec3<f32>(0.0)), clamp(c.a, 0.0, 1.0));
-}
-
-// The resolved clouds at `uv`, bicubic, clamped to the four texels it lies
-// between. Catmull-Rom overshoots at an edge: in the resolve, which re-reads
-// the history every frame, the repeats grew single pixels into specks; in
-// the sky's upsample, the overshoot in the transmittance left a dark rim
-// round partly covered edges and, channel by channel, coloured fringes.
+// The history at `uv`, bicubic (Catmull-Rom over the 4x4 texels round it),
+// clamped to the four texels it lies between. The history is re-read at a
+// fractional position every frame while the view moves: a bilinear fetch
+// blurs a little each time and the blurs compound into a smear; Catmull-Rom
+// keeps it sharp. Its overshoot at an edge is clamped: re-read every frame,
+// it grew single pixels into specks, and in the transmittance it left a dark
+// rim round partly covered edges. Sixteen loads rather than five bilinear
+// taps: the history is 32-bit float, which not every GPU filters.
 fn vc_sample_history(uv: vec2<f32>) -> vec4<f32> {
-    let hist_size = vec2<i32>(textureDimensions(vc_hist));
-    let base_px = vec2<i32>(floor(uv * vec2<f32>(hist_size) - 0.5));
+    let size = vec2<i32>(textureDimensions(vc_hist));
+    let sp = uv * vec2<f32>(size) - 0.5;
+    let base = vec2<i32>(floor(sp));
+    let f = sp - floor(sp);
+    let wx = array<f32, 4>(
+        f.x * (-0.5 + f.x * (1.0 - 0.5 * f.x)),
+        1.0 + f.x * f.x * (-2.5 + 1.5 * f.x),
+        f.x * (0.5 + f.x * (2.0 - 1.5 * f.x)),
+        f.x * f.x * (-0.5 + 0.5 * f.x));
+    let wy = array<f32, 4>(
+        f.y * (-0.5 + f.y * (1.0 - 0.5 * f.y)),
+        1.0 + f.y * f.y * (-2.5 + 1.5 * f.y),
+        f.y * (0.5 + f.y * (2.0 - 1.5 * f.y)),
+        f.y * f.y * (-0.5 + 0.5 * f.y));
+    var r = vec4<f32>(0.0);
     var near_lo = vec4<f32>(1e9);
     var near_hi = vec4<f32>(-1e9);
-    for (var k = 0; k < 4; k = k + 1) {
-        let at = clamp(base_px + vec2<i32>(k & 1, k >> 1u), vec2<i32>(0), hist_size - 1);
-        let c = textureLoad(vc_hist, at, 0);
-        near_lo = min(near_lo, c);
-        near_hi = max(near_hi, c);
+    for (var y = 0; y < 4; y = y + 1) {
+        for (var x = 0; x < 4; x = x + 1) {
+            let at = clamp(base + vec2<i32>(x - 1, y - 1), vec2<i32>(0), size - 1);
+            let c = textureLoad(vc_hist, at, 0);
+            r = r + c * (wx[x] * wy[y]);
+            if (x >= 1 && x <= 2 && y >= 1 && y <= 2) {
+                near_lo = min(near_lo, c);
+                near_hi = max(near_hi, c);
+            }
+        }
     }
-    return clamp(vc_sample_catmull_rom(vc_hist, uv), near_lo, near_hi);
+    return clamp(r, near_lo, near_hi);
 }
 
 fn vc_luma(c: vec3<f32>) -> f32 {
@@ -1709,51 +1720,152 @@ fn vc_box_distance(h: vec4<f32>, centre: vec4<f32>, extent: vec4<f32>) -> f32 {
     return max(max(units.x, units.y), max(units.z, units.w));
 }
 
-// Full resolution, after the march: update the history. One pixel of each
-// 4x4 block has a fresh march this frame and blends it in; the other fifteen
-// keep their history. Half resolution capped every cloud edge at a 2-pixel
-// step, however well the history settled. Either way the history is fetched where this pixel's
-// cloud was on screen last frame (its world point, reprojected with last
-// frame's camera) and compared with a box around this frame's samples
-// nearby, in vc_to_clip's space.
+// The history pixel `uv` falls in, for a history of `size`.
+fn vc_uv_px(uv: vec2<f32>, size: vec2<f32>) -> vec2<i32> {
+    return clamp(vec2<i32>(floor(uv * size)), vec2<i32>(0), vec2<i32>(size) - 1);
+}
+
+// Two cloud distances (m) belong to the same layer of cloud: within
+// VC_LAYER_SPREAD octaves of each other. No cloud (0) goes with any: a
+// cloud's edge is its own cloud and the sky beside it.
+fn vc_same_layer(a: f32, b: f32) -> bool {
+    return a <= 0.0 || b <= 0.0 || abs(log2(a / b)) < VC_LAYER_SPREAD;
+}
+
+// Where the world point `depth` m along `dir` from `cam` lay on last frame's
+// screen (uv; off screen is outside 0..1). The wind has carried the cloud on
+// since, so the point steps back by the drift: the camera's move alone
+// fetched the sky a drifting cloud had just covered, a trail behind every
+// cloud. No cloud (0) is taken as infinitely far: the camera's turn alone.
+fn vc_reproject(cam: vec3<f32>, dir: vec3<f32>, depth: f32) -> vec2<f32> {
+    let dist = select(depth, 1.0e6, depth <= 0.0);
+    let world = cam + dir * dist - vec3<f32>(vc_t.drift.x, 0.0, vc_t.drift.y);
+    let v = world - vec3<f32>(vc_t.prev_right.w, vc_t.prev_up.w, vc_t.prev_forward.w);
+    let z = dot(v, vc_t.prev_forward.xyz);
+    if (z <= 0.0) { return vec2<f32>(-1.0); }
+    let pr = vc_t.prev_right.xyz;
+    let pu = vc_t.prev_up.xyz;
+    return vc_ndc_to_uv(vec2<f32>(dot(v, pr) / (dot(pr, pr) * z), dot(v, pu) / (dot(pu, pu) * z)));
+}
+
+// Quarter resolution, after the march: update the history. Half its pixels
+// have a fresh ray this frame (vc_fresh) and average it in; the other half
+// keep their history. Either way the history is fetched where this pixel's
+// cloud was on screen last frame and compared with a box around this
+// frame's rays nearby, in vc_to_clip's space.
 //
-// The box is built from one jittered sample per 4x4 block, so at a cloud's
-// edge it changes from frame to frame (the samples there hit or miss the
-// cloud). Snapping the stale pixels into it every frame was the edge
-// flicker. Now a history inside the box, or a little outside it, is kept as
-// is, and only one well outside it (a view that opened up, a cloud that
-// moved) is pulled in, more the further out it lies. The fresh pixel blends
-// its sample in as a running mean over the samples its history holds
-// (vc_conf), down to the settled weight.
+// The box takes the fresh pixels of the 5x5 around (12 or 13) that lie at
+// the same distance as this pixel's cloud (vc_same_layer): a near cloud's
+// history is never judged by a far one's rays, nor kept because of them. A
+// history inside the box, or a little outside it (the rays' noise), is kept
+// as is; snapping it into the box every frame snapped cloud edges to the
+// rays' jitter (flicker). One well outside (a view that opened up, a cloud
+// that changed) is pulled in, more the further out it lies. The fresh pixel
+// averages its ray in as one of the samples its history holds (vc_conf), a
+// running mean down to the settled weight.
 @fragment
 fn cloud_resolve_fs(in: VsOut) -> VcResolveOut {
     let px = vec2<i32>(in.clip_pos.xy);
     // The converged reference: the march's own pixels, which are the history's.
-    if (u.quality.w > 0.5) { return VcResolveOut(textureLoad(vc_raw, px, 0), 0.0); }
-    let block_px = px / 4;
-    let size = vec2<i32>(textureDimensions(vc_raw));
+    if (u.quality.w > 0.5) { return VcResolveOut(textureLoad(vc_raw, px, 0), 0.0, textureLoad(vc_raw_depth, px, 0).r); }
+    let qsize = vec2<f32>(textureDimensions(vc_hist));
+    let mmax = vec2<i32>(textureDimensions(vc_raw)) - 1;
+    let fresh = vc_fresh(px, vc_t.params.x);
+    let dir = normalize(u.forward.xyz + in.ndc.x * u.right.xyz + in.ndc.y * u.up.xyz);
+    let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
+    // This frame's clouds here: the fresh pixel's own ray, else its four
+    // fresh neighbours (left, right, up, down) averaged. The 3x3's nearest
+    // cloud is the reprojection's first guess (TAA's closest depth). A ray
+    // of history pixel q is march texel (q.x / 2, q.y).
+    var cur = vec4<f32>(0.0);
+    var cur_depth = 0.0;
+    var nearest = 0.0;
+    for (var k = 0; k < 5; k = k + 1) {
+        // Fresh round a fresh pixel: itself and its diagonals; round a
+        // stale one: its four sides.
+        var o = vec2<i32>(0);
+        if (fresh) {
+            if (k > 0) { o = vec2<i32>(select(-1, 1, (k & 1) == 1), select(-1, 1, k > 2)); }
+        } else {
+            if (k == 4) { break; }
+            o = select(vec2<i32>(select(-1, 1, k == 1), 0), vec2<i32>(0, select(-1, 1, k == 3)), k >= 2);
+        }
+        let q = px + o;
+        let at = clamp(vec2<i32>(q.x >> 1u, q.y), vec2<i32>(0), mmax);
+        let d = textureLoad(vc_raw_depth, at, 0).r;
+        if (d > 0.0 && (nearest <= 0.0 || d < nearest)) { nearest = d; }
+        if (fresh && k == 0) {
+            cur = textureLoad(vc_raw, at, 0);
+            cur_depth = d;
+        } else if (!fresh) {
+            cur = cur + 0.25 * textureLoad(vc_raw, at, 0);
+            if (d > 0.0 && (cur_depth <= 0.0 || d < cur_depth)) { cur_depth = d; }
+        }
+    }
+    // No history here (sky that came into view as the camera turned): this
+    // frame's rays. A fresh pixel's own ray counts as one sample, the
+    // neighbours' average as none, so the next ray replaces it.
+    let valid = vc_t.params.y > 0.5;
+    // This pixel's cloud distance: its fresh ray's, else its history's (the
+    // nearest around only guesses where to read that). The closest depth
+    // around moved a far cloud beside a near one with the near one.
+    var ref_depth = select(nearest, cur_depth, fresh && cur_depth > 0.0);
+    let uv0 = vc_reproject(cam, dir, ref_depth);
+    let on0 = all(uv0 >= vec2<f32>(0.0)) && all(uv0 <= vec2<f32>(1.0));
+    if (!(fresh && cur_depth > 0.0) && valid && on0) {
+        let hist_d = textureLoad(vc_hist_depth, vc_uv_px(uv0, qsize), 0).r;
+        if (hist_d > 0.0) { ref_depth = hist_d; }
+    }
+    let uv = vc_reproject(cam, dir, ref_depth);
+    let on_screen = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    if (!valid || !on_screen) {
+        return VcResolveOut(cur, select(0.0, 1.0, fresh), cur_depth);
+    }
+    // The box, from this frame's rays in the 5x5 around (a checkerboard:
+    // offsets with dx + dy even round a fresh pixel, odd round a stale one;
+    // 12 or 13) at this pixel's distance, sky included; from all of them if
+    // none is (a near cloud passed over a far one). Re-read rather than
+    // kept from above: an array indexed in a loop spills out of registers,
+    // and cost twice the loads.
+    let parity = select(1, 0, fresh);
     var m1 = vec4<f32>(0.0);
     var m2 = vec4<f32>(0.0);
     var lo = vec4<f32>(1e9);
     var hi = vec4<f32>(-1e9);
-    // The nearest cloud around: pixels just off a cloud's edge reproject
-    // with it rather than as infinitely far sky (the TAA closest-depth
-    // trick), so an edge does not split between two motions.
-    var depth = 1.0e9;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let at = clamp(block_px + vec2<i32>(x, y), vec2<i32>(0), size - 1);
+    var n_box = 0.0;
+    var a1 = vec4<f32>(0.0);
+    var a2 = vec4<f32>(0.0);
+    var alo = vec4<f32>(1e9);
+    var ahi = vec4<f32>(-1e9);
+    for (var y = -2; y <= 2; y = y + 1) {
+        for (var x = -2; x <= 2; x = x + 1) {
+            if (((x + y) & 1) != parity) { continue; }
+            let q = px + vec2<i32>(x, y);
+            let at = clamp(vec2<i32>(q.x >> 1u, q.y), vec2<i32>(0), mmax);
             let c = vc_to_clip(textureLoad(vc_raw, at, 0));
-            m1 = m1 + c;
-            m2 = m2 + c * c;
-            lo = min(lo, c);
-            hi = max(hi, c);
+            a1 = a1 + c;
+            a2 = a2 + c * c;
+            alo = min(alo, c);
+            ahi = max(ahi, c);
             let d = textureLoad(vc_raw_depth, at, 0).r;
-            if (d > 0.0) { depth = min(depth, d); }
+            if (vc_same_layer(d, ref_depth)) {
+                m1 = m1 + c;
+                m2 = m2 + c * c;
+                lo = min(lo, c);
+                hi = max(hi, c);
+                n_box = n_box + 1.0;
+            }
         }
     }
-    m1 = m1 / 9.0;
-    let sigma = sqrt(max(m2 / 9.0 - m1 * m1, vec4<f32>(0.0)));
+    if (n_box < 0.5) {
+        m1 = a1;
+        m2 = a2;
+        lo = alo;
+        hi = ahi;
+        n_box = select(12.0, 13.0, fresh);
+    }
+    m1 = m1 / n_box;
+    let sigma = sqrt(max(m2 / n_box - m1 * m1, vec4<f32>(0.0)));
     // The neighbourhood's range, narrowed to 1.5 standard deviations around
     // its mean where one outlier stretches it.
     let box_lo = max(lo, m1 - 1.5 * sigma);
@@ -1762,54 +1874,6 @@ fn cloud_resolve_fs(in: VsOut) -> VcResolveOut {
     // A floor, so a uniform patch (empty sky) still tolerates rounding.
     let extent = max((box_hi - box_lo) * 0.5, vec4<f32>(0.01));
 
-    let offset = vc_block_offset(vc_t.params.x);
-    let fresh = all((px & vec2<i32>(3)) == offset);
-    // This frame's clouds here: the march itself on the fresh pixel, the
-    // fresh samples interpolated on the others. A raw texel holds history
-    // pixel 4 * texel + offset, not the middle of its 4x4 block, so the
-    // interpolation is shifted by (1.5 - offset) history pixels; unshifted,
-    // the estimate wobbled in a sixteen-frame cycle. (Each sample's sub-pixel
-    // jitter differs from its neighbours' and averages out, so it is left
-    // out here.)
-    var cur = textureLoad(vc_raw, block_px, 0);
-    let hist_size = vec2<f32>(size * 4);
-    let here = vc_ndc_to_uv(in.ndc) + (vec2<f32>(1.5) - vec2<f32>(offset)) / hist_size;
-    if (!fresh) {
-        cur = textureSampleLevel(vc_raw, vc_samp, here, 0.0);
-    }
-    let dir = normalize(u.forward.xyz + in.ndc.x * u.right.xyz + in.ndc.y * u.up.xyz);
-    let cam = vec3<f32>(u.right.w, u.up.w, u.forward.w);
-    // No cloud anywhere near: reproject as if infinitely far, i.e. by the
-    // camera's turn alone.
-    if (depth >= 1.0e9) { depth = 1.0e6; }
-    // Where this cloud was last frame: the wind has carried it on since, so
-    // it steps back by the drift. The camera's move alone fetched the sky
-    // a drifting cloud had just covered: a trail behind every cloud.
-    let world = cam + dir * depth - vec3<f32>(vc_t.drift.x, 0.0, vc_t.drift.y);
-    let v = world - vec3<f32>(vc_t.prev_right.w, vc_t.prev_up.w, vc_t.prev_forward.w);
-    let z = dot(v, vc_t.prev_forward.xyz);
-    let pr = vc_t.prev_right.xyz;
-    let pu = vc_t.prev_up.xyz;
-    let prev_ndc = vec2<f32>(dot(v, pr) / (dot(pr, pr) * z), dot(v, pu) / (dot(pu, pu) * z));
-    let uv = vc_ndc_to_uv(prev_ndc);
-    let on_screen = z > 0.0 && all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
-    // No history here: sky that came into view as the camera turned. It
-    // starts from the filtered samples, not from `cur`: one interpolated
-    // march sample is noise, and with one pixel in sixteen refreshed a frame
-    // and histories inside the noise box kept, that noise stayed. A turn
-    // after a still view then left the settled area smooth and lighter
-    // beside a speckled, darker band of newly seen sky.
-    if (vc_t.params.y < 0.5 || !on_screen) {
-        // Four bilinear taps 3/4 of a march texel apart diagonally: a smooth
-        // blur over about 3x3 samples, continuous from pixel to pixel (a
-        // per-block average left the new sky in 4x4 squares).
-        let d = vec2<f32>(0.75) / vec2<f32>(size);
-        let seed = textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(-d.x, -d.y), 0.0)
-            + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(d.x, -d.y), 0.0)
-            + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(-d.x, d.y), 0.0)
-            + textureSampleLevel(vc_raw, vc_samp, here + vec2<f32>(d.x, d.y), 0.0);
-        return VcResolveOut(seed * 0.25, 0.0);
-    }
     let hist = vc_sample_history(uv);
     let h = vc_to_clip(hist);
     let m = vc_box_distance(h, centre, extent);
@@ -1817,51 +1881,100 @@ fn cloud_resolve_fs(in: VsOut) -> VcResolveOut {
     // How far the history moved on screen: from half a history pixel a
     // frame up the view is moving (a turn), below it still (the drift of a
     // cloud a few km out is a twentieth of a pixel a frame).
-    let moved = length((uv - vc_ndc_to_uv(in.ndc)) * vec2<f32>(textureDimensions(vc_hist)));
+    let moved = length((uv - vc_ndc_to_uv(in.ndc)) * qsize);
     let moving = smoothstep(0.1, 0.5, moved);
-    // How many box half-widths out a history is still the samples' noise.
-    // Held still, the reprojection (drift included) is exact and the history
-    // is right unless the clouds themselves changed: the box, from one
-    // jittered sample per block, swings far wider than that along bright
-    // rims, and rejecting at the moving tolerance there let the fresh
-    // samples' noise through as flicker once TAA no longer hid it
-    // (taa_cloud_pixel). Four times as tolerant then.
-    let tol = mix(4.0, 1.0, moving);
+    // How many box half-widths out a history is still the rays' noise. Held
+    // still, the reprojection (drift included) is exact and the history is
+    // right unless the clouds themselves changed, while the box, from single
+    // jittered rays, swings wide along bright rims: rejecting at the moving
+    // tolerance there let the rays' noise through as flicker. More tolerant
+    // then.
+    let tol = mix(VC_TOL_STILL, 1.0, moving);
     // The fresh samples the history holds here. Each fetch of a moving
     // history resamples it, so moving caps the count where the moving
-    // weight was; a history far outside the box loses it (below).
+    // weight is; a history far outside the box loses it (below).
     var n = textureSampleLevel(vc_conf, vc_samp, uv, 0.0).r;
     n = min(n, mix(1.0 / vc_t.params.z - 1.0, 1.0 / vc_t.params.w - 1.0, moving));
     let reject = smoothstep(2.25 * tol, 4.5 * tol, m);
     let kept = mix(hist, clipped, reject);
-    // Only a history far outside (the same reach that takes the fresh
-    // sample whole) loses its count: clipping at the nearer reach happens
-    // along bright rims from the samples' noise alone, and restarting the
-    // count there let single samples through as flicker.
+    // Only a history far outside (a view that opened up) loses its count:
+    // clipping at the nearer reach happens along bright rims from the rays'
+    // noise alone, and restarting the count there let single rays through as
+    // flicker.
     let fast = smoothstep(3.0 * tol, 6.0 * tol, m);
     n = n * (1.0 - fast);
+    // The history's cloud, seen from this frame's camera.
+    let kept_depth = select(0.0, ref_depth, ref_depth > 0.0 && kept.a < 0.999);
     if (!fresh) {
-        // Up to 2.25 tolerances out is the samples' noise: keep the history.
-        // From 4.5 out it is something else (a view that opened up): take
-        // the clip.
-        return VcResolveOut(kept, n);
+        return VcResolveOut(kept, n, kept_depth);
     }
-    // The fresh pixel keeps the same tolerance: where the sunlit rims make
-    // the samples noisy, the box centre jumps from frame to frame, and
-    // taking the fresh sample whole whenever the history looked a little
-    // outside let that noise straight through as flashing blocks.
-    // A still view takes the slow weight, so each edge pixel averages its
-    // whole sub-pixel jitter cycle and settles on its partial cover: the
-    // faster one leaves about a quarter of the edge's contrast swinging with
-    // the last few samples, which showed as a staircase along lit rims. Once
-    // the history moves, each fetch resamples it and the slow weight trailed
-    // dark smears behind clouds, so the faster one comes back (the cap on
-    // n above). In between the sample is averaged in as one of n + 1: a
-    // history that just stopped moving, or was seeded, converges at the
-    // running mean's pace, not the settled one's.
+    // A still view takes the slow weight, so each edge pixel averages many
+    // sub-pixel points and settles on its partial cover. Once the history
+    // moves, each fetch resamples it and a slow weight trails dark smears
+    // behind clouds, so the faster one comes back (the cap on n above). In
+    // between the ray is averaged in as one of n + 1: a history that just
+    // stopped moving, or was seeded, converges at the running mean's pace,
+    // not the settled one's.
     let weight = max(1.0 / (n + 1.0), vc_t.params.z);
-    let count = min(n + 1.0, 1.0 / vc_t.params.z - 1.0);
-    return VcResolveOut(mix(kept, cur, weight), count);
+    let samples = min(n + 1.0, 1.0 / vc_t.params.z - 1.0);
+    let color = mix(kept, cur, weight);
+    var depth = kept_depth;
+    if (cur_depth > 0.0) {
+        depth = select(cur_depth, mix(kept_depth, cur_depth, weight), kept_depth > 0.0 && vc_same_layer(kept_depth, cur_depth));
+    } else if (color.a >= 0.999) {
+        depth = 0.0;
+    }
+    return VcResolveOut(color, samples, depth);
+}
+
+// The resolved clouds at screen `uv`, from the quarter-resolution history:
+// bicubic (Catmull-Rom over the 4x4 history pixels round it), but only from
+// those at the distance of the one it lies in (vc_same_layer), clamped to
+// the four nearest so it cannot ring. A near cloud's edge over a far one
+// stays a step of one history pixel instead of a blend of the two (the step
+// is the near cloud's silhouette; the blend would be a halo of far cloud
+// round it). Bilinear (four taps) left every edge a history pixel soft:
+// sunset error 2.04 against 1.75, for some 0.25 ms more at 1440p. Not
+// dithered: RDR2 picks one of the four taps at random, which only TAA on the
+// clouds can smooth, and that flickered five times as much (results/T3.md).
+fn vc_upscale(uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(vc_hist));
+    let sp = uv * size - 0.5;
+    let base = vec2<i32>(floor(sp));
+    let f = sp - floor(sp);
+    let hi_px = vec2<i32>(size) - 1;
+    let d_ref = textureLoad(vc_hist_depth, vc_uv_px(uv, size), 0).r;
+    let wx = array<f32, 4>(
+        f.x * (-0.5 + f.x * (1.0 - 0.5 * f.x)),
+        1.0 + f.x * f.x * (-2.5 + 1.5 * f.x),
+        f.x * (0.5 + f.x * (2.0 - 1.5 * f.x)),
+        f.x * f.x * (-0.5 + 0.5 * f.x));
+    let wy = array<f32, 4>(
+        f.y * (-0.5 + f.y * (1.0 - 0.5 * f.y)),
+        1.0 + f.y * f.y * (-2.5 + 1.5 * f.y),
+        f.y * (0.5 + f.y * (2.0 - 1.5 * f.y)),
+        f.y * f.y * (-0.5 + 0.5 * f.y));
+    var acc = vec4<f32>(0.0);
+    var wsum = 0.0;
+    var lo = vec4<f32>(1e9);
+    var hi = vec4<f32>(-1e9);
+    for (var y = 0; y < 4; y = y + 1) {
+        for (var x = 0; x < 4; x = x + 1) {
+            let at = clamp(base + vec2<i32>(x - 1, y - 1), vec2<i32>(0), hi_px);
+            let d = textureLoad(vc_hist_depth, at, 0).r;
+            if (!vc_same_layer(d, d_ref)) { continue; }
+            let c = textureLoad(vc_hist, at, 0);
+            let w = wx[x] * wy[y];
+            acc = acc + c * w;
+            wsum = wsum + w;
+            if (x >= 1 && x <= 2 && y >= 1 && y <= 2) {
+                lo = min(lo, c);
+                hi = max(hi, c);
+            }
+        }
+    }
+    // The pixel's own history pixel is always in its layer, so lo <= hi.
+    return clamp(acc / max(wsum, 1e-3), lo, hi);
 }
 
 @fragment
@@ -1879,7 +1992,7 @@ fn sky_fs(in: VsOut) -> SkyOut {
     // it every frame; the sun's disk behind a thin cloud flickered.
     var c = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     if (u.volume.x > 0.5) {
-        c = vc_sample_history(vc_ndc_to_uv(in.ndc));
+        c = vc_upscale(vc_ndc_to_uv(in.ndc));
         if (c.a < VC_TAA_CLEAR) { ndc = in.ndc; }
     }
     let dir = normalize(u.forward.xyz + ndc.x * u.right.xyz + ndc.y * u.up.xyz);
