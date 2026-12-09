@@ -882,8 +882,15 @@ struct CloudTemporal {
     // of a fresh sample while the view holds still, w = the same once the
     // history moves (cloud_resolve_fs).
     params: vec4<f32>,
+    // xy = how far the wind carried the cloud field since last frame (world
+    // x, z in m; volumetric_clouds.rs drift_step), zw unused.
+    drift: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> vc_t: CloudTemporal;
+// Transmittance of the clouds below which a sky pixel is theirs: TAA passes
+// it through (post.rs TAA_CLOUD_CLEAR, the same value), so sky_fs draws it
+// unjittered.
+const VC_TAA_CLEAR: f32 = 0.99;
 // This frame's march, a sixteenth of the history's pixels (one of each 4x4):
 // rgb = light scattered toward the camera, a = transmittance of the sky
 // behind, haze and the far fade already folded in.
@@ -1766,7 +1773,11 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     // No cloud anywhere near: reproject as if infinitely far, i.e. by the
     // camera's turn alone.
     if (depth >= 1.0e9) { depth = 1.0e6; }
-    let v = cam + dir * depth - vec3<f32>(vc_t.prev_right.w, vc_t.prev_up.w, vc_t.prev_forward.w);
+    // Where this cloud was last frame: the wind has carried it on since, so
+    // it steps back by the drift. The camera's move alone fetched the sky
+    // a drifting cloud had just covered: a trail behind every cloud.
+    let world = cam + dir * depth - vec3<f32>(vc_t.drift.x, 0.0, vc_t.drift.y);
+    let v = world - vec3<f32>(vc_t.prev_right.w, vc_t.prev_up.w, vc_t.prev_forward.w);
     let z = dot(v, vc_t.prev_forward.xyz);
     let pr = vc_t.prev_right.xyz;
     let pu = vc_t.prev_up.xyz;
@@ -1794,27 +1805,39 @@ fn cloud_resolve_fs(in: VsOut) -> @location(0) vec4<f32> {
     let h = vc_to_clip(hist);
     let m = vc_box_distance(h, centre, extent);
     let clipped = vc_from_clip(centre + (h - centre) / max(m, 1.0));
+    // How far the history moved on screen: from half a history pixel a
+    // frame up the view is moving (a turn), below it still (the drift of a
+    // cloud a few km out is a twentieth of a pixel a frame).
+    let moved = length((uv - vc_ndc_to_uv(in.ndc)) * vec2<f32>(textureDimensions(vc_hist)));
+    let moving = smoothstep(0.1, 0.5, moved);
+    // How many box half-widths out a history is still the samples' noise.
+    // Held still, the reprojection (drift included) is exact and the history
+    // is right unless the clouds themselves changed: the box, from one
+    // jittered sample per block, swings far wider than that along bright
+    // rims, and rejecting at the moving tolerance there let the fresh
+    // samples' noise through as flicker once TAA no longer hid it
+    // (taa_cloud_pixel). Four times as tolerant then.
+    let tol = mix(4.0, 1.0, moving);
     if (!fresh) {
-        // Up to 1.5 box half-widths out is the samples' noise: keep the
-        // history. From 3 out it is something else: take the clip.
-        return mix(hist, clipped, smoothstep(1.5, 3.0, m));
+        // Up to 2.25 tolerances out is the samples' noise: keep the history.
+        // From 4.5 out it is something else (a view that opened up): take
+        // the clip.
+        return mix(hist, clipped, smoothstep(2.25 * tol, 4.5 * tol, m));
     }
     // The same tolerance for the fresh pixel: where the sunlit rims make
     // the samples noisy, the box centre jumps from frame to frame, and
     // taking the fresh sample whole whenever the history looked a little
     // outside let that noise straight through as flashing blocks.
-    let reject = smoothstep(1.5, 3.0, m);
+    let reject = smoothstep(2.25 * tol, 4.5 * tol, m);
     let kept = mix(hist, clipped, reject);
     // A still view takes the slow weight, so each edge pixel averages its
     // whole sub-pixel jitter cycle and settles on its partial cover: the
     // faster one leaves about a quarter of the edge's contrast swinging with
     // the last few samples, which showed as a staircase along lit rims. Once
-    // the history moves (half a history pixel a frame and up), each fetch
-    // resamples it and the slow weight trailed dark smears behind clouds,
-    // so the faster one comes back.
-    let moved = length((uv - vc_ndc_to_uv(in.ndc)) * vec2<f32>(textureDimensions(vc_hist)));
-    let weight = mix(vc_t.params.z, vc_t.params.w, smoothstep(0.1, 0.5, moved));
-    return mix(kept, cur, mix(weight, 1.0, smoothstep(2.0, 4.0, m)));
+    // the history moves, each fetch resamples it and the slow weight trailed
+    // dark smears behind clouds, so the faster one comes back.
+    let weight = mix(vc_t.params.z, vc_t.params.w, moving);
+    return mix(kept, cur, mix(weight, 1.0, smoothstep(3.0 * tol, 6.0 * tol, m)));
 }
 
 @fragment
@@ -1824,7 +1847,17 @@ fn sky_fs(in: VsOut) -> SkyOut {
     // any other surface's. Unjittered, TAA's unjitter shifted the sky by an
     // offset it never had. Geometry moves by -jitter in NDC (proj[2][0] times
     // view z), so this pixel shows the direction at +jitter.
-    let ndc = in.ndc + u.weather.zw;
+    var ndc = in.ndc + u.weather.zw;
+    // The volumetric clouds, marched and resolved before this pass (the
+    // history is at the render's resolution). Unjittered, and with them the
+    // sky behind: TAA leaves a pixel with cloud as drawn (post.rs
+    // taa_cloud_pixel, the same threshold), so any jitter there would wobble
+    // it every frame; the sun's disk behind a thin cloud flickered.
+    var c = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (u.volume.x > 0.5) {
+        c = vc_sample_history(vc_ndc_to_uv(in.ndc));
+        if (c.a < VC_TAA_CLEAR) { ndc = in.ndc; }
+    }
     let dir = normalize(u.forward.xyz + ndc.x * u.right.xyz + ndc.y * u.up.xyz);
     // Below the horizon the sky-view LUT holds the ray that ends on the planet:
     // a short, unlit path, so nearly black. A scene whose ground stops short of
@@ -1875,11 +1908,9 @@ fn sky_fs(in: VsOut) -> SkyOut {
     let shade_grey = CLOUD_SHADE_GREY;
 
     if (u.volume.x > 0.5) {
-        // Marched and resolved before this pass (the history is at the
-        // render's resolution): the sky behind is dimmed by their
-        // transmittance and their light added. Bicubic, which is exact on
-        // pixel centres and keeps an edge sharp if the sizes ever differ.
-        let c = vc_sample_history(vc_ndc_to_uv(ndc));
+        // The sky behind is dimmed by the clouds' transmittance and their
+        // light added. Bicubic, which is exact on pixel centres and keeps an
+        // edge sharp if the sizes ever differ.
         radiance = radiance * c.a + c.rgb;
     } else {
     let cc = cloud_cover_view_weather(cam, dir, sun_dir, u.wind.xy, u.intensity.y, u.cloud, cover);

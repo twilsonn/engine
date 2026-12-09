@@ -580,7 +580,8 @@ struct TaaParams {
     prev_vp: mat4x4<f32>,
     /// x = 1 when the sky writes its own velocity (the procedural sky);
     /// y = 1 to resolve the sky only: geometry's pixels pass through
-    /// (set_taa_sky_only); zw unused.
+    /// (set_taa_sky_only); z = 1 when the volumetric clouds were resolved
+    /// this frame (cloud_hist holds them); w unused.
     flags: vec4<f32>,
 };
 
@@ -594,6 +595,10 @@ struct TaaParams {
 @group(0) @binding(7) var velocity_tex: texture_2d<f32>;
 @group(0) @binding(8) var velocity_samp: sampler;
 @group(0) @binding(9) var history_depth_tex: texture_2d<f32>;
+// The volumetric clouds' group 1 (env.rs CloudTemporal and after): their
+// resolved history, this frame's, at the render's resolution over the screen.
+@group(1) @binding(3) var cloud_hist: texture_2d<f32>;
+@group(1) @binding(4) var cloud_samp: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -753,6 +758,9 @@ fn fs_main(in: VsOut) -> TaaOut {
     var closest_coord = center_coord;
     var depth = textureLoad(depth_tex, center_coord, 0);
     if (u.flags.y > 0.5 && depth < 0.9999) {
+        return taa_passthrough(in.uv, depth);
+    }
+    if (taa_cloud_pixel(in.uv, depth)) {
         return taa_passthrough(in.uv, depth);
     }
     for (var i = 0; i < 4; i = i + 1) {
@@ -1345,6 +1353,21 @@ fn taa_passthrough(uv: vec2<f32>, depth: f32) -> TaaOut {
     );
 }
 
+// Transmittance of the clouds below which a sky pixel is theirs: a 1% veil
+// changes the pixel by less than TAA would. env.rs VC_TAA_CLEAR is the same,
+// so sky_fs draws exactly these pixels unjittered.
+const TAA_CLOUD_CLEAR: f32 = 0.99;
+
+// A sky pixel with volumetric cloud in it. The clouds' own history already
+// averaged them over time (cloud_resolve_fs, which follows their drift);
+// TAA's history on top filtered them a second time, by the camera's motion
+// alone, so they trailed and took longer to settle. Such a pixel passes
+// through as drawn: sky_fs samples the clouds unjittered for that reason.
+fn taa_cloud_pixel(uv: vec2<f32>, depth: f32) -> bool {
+    if (u.flags.z < 0.5 || depth < 0.9999) { return false; }
+    return textureSampleLevel(cloud_hist, cloud_samp, uv, 0.0).a < TAA_CLOUD_CLEAR;
+}
+
 // The fast TAA (set_taa_fast; the mobile default), for TAA resolving at its
 // input's resolution: the current pixel as rendered, history clamped to the
 // variance of the pixel and its 4-neighbour cross in YCoCg, one bilinear
@@ -1364,6 +1387,9 @@ fn fs_main_fast(in: VsOut) -> TaaOut {
     var closest_coord = coord;
     var depth = textureLoad(depth_tex, coord, 0);
     if (u.flags.y > 0.5 && depth < 0.9999) {
+        return taa_passthrough(in.uv, depth);
+    }
+    if (taa_cloud_pixel(in.uv, depth)) {
         return taa_passthrough(in.uv, depth);
     }
     var m1 = rgb_to_ycocg(current_sample.rgb);

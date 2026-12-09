@@ -909,7 +909,7 @@ impl Renderer {
                 flags: [
                     if self.procedural_sky_enabled { 1.0 } else { 0.0 },
                     if self.taa_sky_only { 1.0 } else { 0.0 },
-                    0.0,
+                    if self.taa_reads_clouds() { 1.0 } else { 0.0 },
                     0.0,
                 ],
             };
@@ -1136,6 +1136,7 @@ impl Renderer {
                 pass.set_pipeline(&self.taa_pipeline);
             }
             pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(1, self.volumetric.taa_bind_group(), &[]);
             pass.draw(0..3, 0..1);
             drop(pass);
             #[cfg(not(target_arch = "wasm32"))]

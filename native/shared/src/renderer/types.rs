@@ -1296,7 +1296,9 @@ pub(super) struct TaaParams {
     pub(super) prev_vp: [[f32; 4]; 4],
     /// x = 1 when the sky writes its own velocity (the procedural sky),
     /// which TAA then reprojects sky pixels by; y = 1 to resolve the sky
-    /// only (`set_taa_sky_only`): geometry passes through; zw unused.
+    /// only (`set_taa_sky_only`): geometry passes through; z = 1 when the
+    /// volumetric clouds were resolved this frame: sky pixels with cloud in
+    /// them pass through (their own history already resolved them); w unused.
     pub(super) flags: [f32; 4],
 }
 

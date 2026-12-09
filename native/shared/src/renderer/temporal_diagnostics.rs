@@ -67,6 +67,9 @@ fn fs_diagnostics(in: VsOut) -> TaaDiagnosticOut {"#
     let passthrough = "    if (u.flags.y > 0.5 && depth < 0.9999) {\n        return taa_passthrough(in.uv, depth);\n    }\n";
     assert!(source.contains(passthrough), "TAA sky-only passthrough changed; diagnostics must follow it");
     let source = source.replacen(passthrough, "", 1);
+    let cloud_passthrough = "    if (taa_cloud_pixel(in.uv, depth)) {\n        return taa_passthrough(in.uv, depth);\n    }\n";
+    assert!(source.contains(cloud_passthrough), "TAA cloud passthrough changed; diagnostics must follow it");
+    let source = source.replacen(cloud_passthrough, "", 1);
     assert!(
         source.contains("fn fs_diagnostics"),
         "TAA entry point changed; diagnostics must follow it"

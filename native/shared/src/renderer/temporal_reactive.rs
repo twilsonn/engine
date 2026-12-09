@@ -349,7 +349,7 @@ impl Renderer {
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("taa_reactive_pipeline_layout"),
-                bind_group_layouts: &[Some(&layout)],
+                bind_group_layouts: &[Some(&layout), Some(&self.volumetric.bgl)],
                 immediate_size: 0,
             });
         let pipeline = self

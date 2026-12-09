@@ -4921,7 +4921,9 @@ impl Renderer {
             temporal_reactive::create_taa_bind_group_layout(&device, "taa_layout", false);
         let taa_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("taa_pl_layout"),
-            bind_group_layouts: &[Some(&taa_layout)],
+            // Group 1: the clouds' own (the resolved history TAA leaves
+            // cloud pixels to).
+            bind_group_layouts: &[Some(&taa_layout), Some(&volumetric.bgl)],
             immediate_size: 0,
         });
         let create_taa_pipeline = |label: &'static str, entry: &'static str| {

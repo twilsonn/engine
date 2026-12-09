@@ -68,6 +68,9 @@ pub(super) struct CloudTemporalUniforms {
     /// x = frame index, y = 1 when the history is usable, z = blend weight
     /// while still, w = blend weight while the history moves.
     pub(super) params: [f32; 4],
+    /// xy = how far the wind carried the clouds since the history's frame
+    /// ([`drift_step`]), zw unused.
+    pub(super) drift: [f32; 4],
 }
 
 /// Texels a side of the cloud shadow map (`CLOUD_SHADOW_SIZE` in the sky
@@ -182,12 +185,17 @@ pub(super) struct VolumetricClouds {
     resolve_pipeline: LazyRenderPipeline,
     shadow_pipeline: LazyRenderPipeline,
     targets: Option<Targets>,
+    /// 1x1 targets for TAA's group 1 before the clouds have any (TAA then
+    /// ignores them: `TaaParams::flags.z` is 0).
+    placeholder: Option<Targets>,
     frame: u32,
     /// The history written this frame (0 or 1).
     current: usize,
     /// The history holds the clouds of the camera in `prev_basis`.
     history_valid: bool,
     prev_basis: [[f32; 4]; 3],
+    /// The cloud time (`wind.w`) the history was drawn at.
+    prev_cloud_time: f32,
 }
 
 /// `SkyUniforms::quality` for a quality level: x = 1 high, 0 low. Anything
@@ -239,6 +247,22 @@ pub(super) fn fixed_cloud_time(seconds: f32) -> Option<f32> {
 /// the renderer's clock.
 pub(super) fn cloud_time(fixed: Option<f32>, clock: f32) -> f32 {
     fixed.unwrap_or(clock)
+}
+
+/// How far the wind carried the cloud field (world x, z in m) between cloud
+/// times `prev_t` and `t`: `cloud_drift` in clouds.wgsl at `t` minus at
+/// `prev_t`, with its default heading when no wind is set. The resolve
+/// moves its reprojected point back by this, so a drifting cloud finds its
+/// own history instead of the sky it covered last frame (a trail). Taken in
+/// f64 from the times, as the f32 offsets themselves reach tens of km.
+pub(super) fn drift_step(wind_xy: [f32; 2], speed: f32, prev_t: f32, t: f32) -> [f32; 2] {
+    let (mut x, mut z) = (wind_xy[0] as f64, wind_xy[1] as f64);
+    if x * x + z * z < 1e-6 {
+        (x, z) = (1.0, 0.25);
+    }
+    let len = (x * x + z * z).sqrt();
+    let d = speed as f64 * (t as f64 - prev_t as f64) / len;
+    [(x * d) as f32, (z * d) as f32]
 }
 
 impl VolumetricClouds {
@@ -364,7 +388,7 @@ impl VolumetricClouds {
             "cloud_shadow_fs",
             &[target(SHADOW_MAP_FORMAT)],
         );
-        Self {
+        let mut clouds = Self {
             bgl,
             uniform_buffer,
             sampler,
@@ -372,11 +396,15 @@ impl VolumetricClouds {
             resolve_pipeline,
             shadow_pipeline,
             targets: None,
+            placeholder: None,
             frame: 0,
             current: 0,
             history_valid: false,
             prev_basis: [[0.0; 4]; 3],
-        }
+            prev_cloud_time: 0.0,
+        };
+        clouds.placeholder = Some(clouds.create_targets(device, (1, 1), (1, 1)));
+        clouds
     }
 
     /// (Re)create the targets: the histories at `size`, the march's at
@@ -385,6 +413,11 @@ impl VolumetricClouds {
         if self.targets.as_ref().is_some_and(|t| t.size == size && t.march_size == march_size) {
             return;
         }
+        self.targets = Some(self.create_targets(device, size, march_size));
+        self.history_valid = false;
+    }
+
+    fn create_targets(&self, device: &wgpu::Device, size: (u32, u32), march_size: (u32, u32)) -> Targets {
         let make = |label: &'static str, format, (width, height): (u32, u32)| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -442,7 +475,7 @@ impl VolumetricClouds {
         };
         let bind_groups = [bind_group(&history_views[0]), bind_group(&history_views[1])];
         let [h0, h1] = history;
-        self.targets = Some(Targets {
+        Targets {
             size,
             march_size,
             _textures: vec![raw, raw_depth, h0, h1],
@@ -450,8 +483,7 @@ impl VolumetricClouds {
             raw_depth_view,
             history_views,
             bind_groups,
-        });
-        self.history_valid = false;
+        }
     }
 
     /// The march's jitter sequence position, for `SkyUniforms.intensity.w`
@@ -465,12 +497,27 @@ impl VolumetricClouds {
     pub(super) fn sky_bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.targets.as_ref().map(|t| &t.bind_groups[self.current])
     }
+
+    /// Group 1 for TAA, which reads this frame's resolved clouds to leave
+    /// their pixels alone: the sky's, or a placeholder before there is one.
+    pub(super) fn taa_bind_group(&self) -> &wgpu::BindGroup {
+        self.sky_bind_group().unwrap_or_else(|| {
+            &self.placeholder.as_ref().expect("placeholder made in new").bind_groups[0]
+        })
+    }
 }
 
 impl Renderer {
     /// The clouds' shadow map is drawn this frame: the volumetric clouds are
     /// on, and so is the procedural sky that draws them.
     fn cloud_shadow_map_drawn(&self) -> bool {
+        self.procedural_sky_enabled && self.volumetric_clouds[0] > 0.5
+    }
+
+    /// The clouds were resolved this frame (`prepare_volumetric_clouds` runs
+    /// whenever the procedural sky does), so TAA's group 1 holds them and
+    /// TAA leaves their pixels alone (`TaaParams::flags.z`).
+    pub(super) fn taa_reads_clouds(&self) -> bool {
         self.procedural_sky_enabled && self.volumetric_clouds[0] > 0.5
     }
 
@@ -515,7 +562,14 @@ impl Renderer {
         self.write_procedural_sky_uniforms(self.lighting_uniforms.camera_pos[3]);
         let basis = self.procedural_sky_basis();
 
+        let cloud_time = self.lighting_uniforms.wind[3];
         let vc = &mut self.volumetric;
+        let step = drift_step(
+            [self.lighting_uniforms.wind[0], self.lighting_uniforms.wind[1]],
+            self.cloud_params[3],
+            vc.prev_cloud_time,
+            cloud_time,
+        );
         // Split views draw several cameras a frame into one history: no
         // reprojection is right for all of them, so each frame stands alone.
         let history_valid = vc.history_valid && self.split.count < 2;
@@ -529,6 +583,7 @@ impl Renderer {
                 BLEND,
                 BLEND_MOVING,
             ],
+            drift: [step[0], step[1], 0.0, 0.0],
         };
         self.queue
             .write_buffer(&vc.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -621,6 +676,7 @@ impl Renderer {
         profiler.end("cloud_shadow");
 
         vc.prev_basis = basis;
+        vc.prev_cloud_time = cloud_time;
         // The reference writes no history worth keeping: leaving it starts
         // the normal march afresh.
         vc.history_valid = reference <= 0.0;
@@ -666,8 +722,9 @@ mod tests {
         assert!(BLEND <= 1.0 / 8.0, "still blend {BLEND} averages at least eight samples");
         assert!(BLEND_MOVING > BLEND, "a moving history blends faster");
         let resolve = shader_fn("cloud_resolve_fs");
+        assert!(resolve.contains("let moving = smoothstep(0.1, 0.5, moved);"));
         assert!(
-            resolve.contains("mix(vc_t.params.z, vc_t.params.w, smoothstep(0.1, 0.5, moved))"),
+            resolve.contains("mix(vc_t.params.z, vc_t.params.w, moving)"),
             "the resolve picks the weight from how far the history moved"
         );
     }
@@ -694,8 +751,18 @@ mod tests {
     #[test]
     fn the_sky_is_jittered_and_writes_its_own_motion() {
         let sky = shader_fn("sky_fs");
-        assert!(sky.contains("let ndc = in.ndc + u.weather.zw;"), "the sky takes the TAA jitter");
-        assert!(sky.contains("vc_sample_history(vc_ndc_to_uv(ndc))"), "and so do its clouds");
+        assert!(sky.contains("var ndc = in.ndc + u.weather.zw;"), "the sky takes the TAA jitter");
+        // A pixel with cloud does not, sky behind included: TAA leaves it as
+        // drawn (below), so a jitter there would wobble it every frame (the
+        // sun's disk behind a thin cloud flickered).
+        assert!(sky.contains("vc_sample_history(vc_ndc_to_uv(in.ndc))"), "clouds unjittered");
+        assert!(sky.contains("if (c.a < VC_TAA_CLEAR) { ndc = in.ndc; }"));
+        assert!(!sky.contains("vc_sample_history(vc_ndc_to_uv(ndc))"));
+        // Sky and TAA agree on what a cloud pixel is.
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        let taa = super::super::shaders::TAA_SHADER_WGSL;
+        assert!(src.contains("const VC_TAA_CLEAR: f32 = 0.99;"));
+        assert!(taa.contains("const TAA_CLOUD_CLEAR: f32 = 0.99;"));
         assert!(sky.contains("out.velocity = vc_sky_velocity(in.ndc);"));
         let taa = super::super::shaders::TAA_SHADER_WGSL;
         assert!(taa.contains("if (u.flags.x > 0.5) {"), "TAA reprojects the sky by its velocity");
@@ -704,6 +771,33 @@ mod tests {
             2,
             "both TAA entry points pass geometry through in sky-only mode"
         );
+    }
+
+    #[test]
+    fn taa_leaves_cloud_pixels_to_the_clouds_own_history() {
+        // The clouds' history already averages them over time; TAA's
+        // second history on top trailed them and slowed their settling.
+        let taa = super::super::shaders::TAA_SHADER_WGSL;
+        assert!(taa.contains("@group(1) @binding(3) var cloud_hist: texture_2d<f32>;"));
+        assert!(taa.contains("@group(1) @binding(4) var cloud_samp: sampler;"));
+        assert_eq!(
+            taa.matches("if (taa_cloud_pixel(in.uv, depth)) {\n        return taa_passthrough(in.uv, depth);").count(),
+            2,
+            "both TAA entry points pass cloud pixels through"
+        );
+        let owns = &taa[taa.find("fn taa_cloud_pixel(").expect("TAA declares taa_cloud_pixel")..];
+        let owns = &owns[..owns.find("\n}\n").unwrap()];
+        assert!(owns.contains("u.flags.z < 0.5"), "only while the clouds are resolved this frame");
+        assert!(owns.contains("depth < 0.9999"), "sky pixels only");
+        assert!(owns.contains("textureSampleLevel(cloud_hist, cloud_samp, uv, 0.0).a < TAA_CLOUD_CLEAR"));
+        // The pipelines read the history through the clouds' own group 1.
+        let module = wgpu::naga::front::wgsl::parse_str(taa).expect("TAA parses");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("TAA validates");
     }
 
     #[test]
@@ -880,6 +974,47 @@ mod tests {
             ty.inner.size(module.to_ctx()) as usize,
             std::mem::size_of::<CloudTemporalUniforms>()
         );
+    }
+
+    #[test]
+    fn the_drift_step_is_how_far_the_wind_carried_the_clouds_since_last_frame() {
+        // Wind (3, 4) at 8 m/s for half a second: 4 m along (0.6, 0.8).
+        let step = drift_step([3.0, 4.0], 8.0, 10.0, 10.5);
+        assert!((step[0] - 2.4).abs() < 1e-4 && (step[1] - 3.2).abs() < 1e-4, "{step:?}");
+        // No wind set: the shader's default heading (1, 0.25).
+        let step = drift_step([0.0, 0.0], 8.0, 0.0, 1.0);
+        let n = (1.0f32 + 0.0625).sqrt();
+        assert!((step[0] - 8.0 / n).abs() < 1e-4 && (step[1] - 2.0 / n).abs() < 1e-4, "{step:?}");
+        // Exact a frame's step even an hour into the clock, where
+        // differencing two f32 drift offsets loses centimetres.
+        let step = drift_step([1.0, 0.0], 8.0, 3600.0, 3600.0 + 1.0 / 60.0);
+        assert!((step[0] - 8.0 / 60.0).abs() < 1e-3, "{step:?}");
+        // A held clock (a paused fixed time): no step.
+        assert_eq!(drift_step([1.0, 0.0], 8.0, 5.0, 5.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_history_is_fetched_where_the_wind_had_the_cloud_last_frame() {
+        // Reprojecting the camera's move alone fetched the sky a drifting
+        // cloud had not yet covered: trails behind every cloud.
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(
+            resolve.contains("let world = cam + dir * depth - vec3<f32>(vc_t.drift.x, 0.0, vc_t.drift.y);"),
+            "the reprojected point steps back by the drift"
+        );
+        assert!(resolve.contains("let v = world - vec3<f32>(vc_t.prev_right.w, vc_t.prev_up.w, vc_t.prev_forward.w);"));
+    }
+
+    #[test]
+    fn a_still_history_is_kept_through_the_samples_noise() {
+        // With the drift in the reprojection a still view's history is
+        // right; rejecting it at the moving tolerance along bright rims let
+        // the fresh samples' noise through as flicker once TAA stopped
+        // filtering the clouds (horizon flicker 0.076 -> 0.098).
+        let resolve = shader_fn("cloud_resolve_fs");
+        assert!(resolve.contains("let tol = mix(4.0, 1.0, moving);"));
+        assert_eq!(resolve.matches("smoothstep(2.25 * tol, 4.5 * tol, m)").count(), 2, "stale and fresh pixels");
+        assert!(resolve.contains("mix(weight, 1.0, smoothstep(3.0 * tol, 6.0 * tol, m))"));
     }
 
     #[test]
