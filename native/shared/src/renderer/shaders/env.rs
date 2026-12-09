@@ -1019,21 +1019,17 @@ const VC_FINE_MIN_LOW: f32 = 24.0; // the same at low quality
 const VC_FINE_MAX_LOW: f32 = 80.0;
 const VC_EMPTY_RUN: i32 = 8;       // fine steps of clear air before going coarse again
 // The light march (vc_light_depth, Nubis 2017): a cone of VC_LIGHT_STEPS
-// samples toward the sun, then one long sample past it.
+// samples toward the sun.
 const VC_LIGHT_STEPS: i32 = 6;
 const VC_LIGHT_FIRST: f32 = 10.0;  // metres: the first light step, under the light's mean free
                                    // path (14 m) so a billow can shade the one beside it
 const VC_LIGHT_GROWTH: f32 = 2.0;  // each step this much longer: 630 m in six
 const VC_LIGHT_CONE: f32 = 0.5;    // the cone's radius per metre toward the sun
-const VC_LIGHT_FINAL: f32 = 640.0; // metres: the long last sample, shade from cloud further off
 // Each cone sample turns the golden angle round the sun ray from the last.
 const VC_LIGHT_TURN: vec2<f32> = vec2<f32>(-0.73736888, 0.67549029);
 // Optical depth past which the light march stops: the octave that reaches
 // furthest (exp(-od / 4), weight 0.16) leaves under 0.3% of the sun.
 const VC_LIGHT_OPAQUE: f32 = 16.0;
-const VC_LIGHT_NOISE: i32 = 2;     // cone samples before this read the noise, the rest the maps
-// The mean of 1 - the shape noise (vc_density's erosion), for vc_map_density.
-const VC_SHAPE_MEAN: f32 = 0.5;
 const VC_LIGHT_DETAIL: i32 = 2;    // light steps that see the detail (high quality)
 // How far the detail moves the edge, either way around the detail noise's
 // mean (cloud_noise.rs checks it), so the clouds keep their size; what it
@@ -1292,69 +1288,56 @@ struct VcResult {
 // jumps ran down the cloud as vertical stripes. Each sample sits off the
 // sun ray by VC_LIGHT_CONE of its distance, turning the golden angle from
 // the last, so the six read the density round the light's path, not along
-// one line: a low sun's path runs sideways through the cloud, and one line
-// of samples swung with the sub-pixel point each ray took. The cone is the
-// same every frame: the first step is about the light's mean free path in
-// a cumulus, and moving its sample from frame to frame swung a sunlit rim's
-// brightness several-fold, a flicker the history could not average out.
-// One long sample (VC_LIGHT_FINAL) past the cone adds shade from cloud
-// further off. Paying for the two extra samples: from VC_LIGHT_NOISE on, the
-// cone has spread wider than the noise's billows and the samples read the
-// maps alone (vc_map_density, Nubis's cheap samples), as does the long one;
-// and deep in a cloud, once the light is gone (VC_LIGHT_OPAQUE), the rest
-// are skipped. With full reads throughout the march cost ~13% more than
-// T3's five-step line; maps alone from the third sample on, ~3-6% more;
-// from the second (the detail-reading ones keep the noise), the same.
+// one line. The cone is the same every frame: the first step is about the
+// light's mean free path in a cumulus, and moving its sample from frame to
+// frame swung a sunlit rim's brightness several-fold, a flicker the history
+// could not average out.
+//
+// The cone never rises above the sun ray: an offset that would point up is
+// laid level (cone_v points down, and only k.y > 0 moves along it). With
+// the sun just under the horizon (sunset, 0.6 deg down) the lit part of a
+// belly is a skin a few metres thick: the sun ray leaves the base 100 m out
+// for every metre above it. Brightness there is a knife edge of the samples'
+// height: lifted even ~10 m above the ray (any upward spread, 0.15 of the
+// cone or more) they land deep in the deck and the bellies went dark (a
+// third of T3's brightness); spread down, they leave the deck and the
+// bellies turned a flat, too-bright wash, lit even with the sun above the
+// base. Level samples keep T3's lit, textured undersides. The knife edge is
+// also the sunset flicker (rays' jittered heights sample that skin), which
+// the light march cannot smooth without moving that brightness: it is left
+// to the primary march (results/T4-fix.md).
+//
+// Every sample reads the noise: samples from the maps alone followed the
+// smooth coverage map, and the grey undersides showed its level lines as
+// contour rings. There is no long sample past the cone, so the light reaches
+// 630 m, like T3's five-step line. Deep in a cloud, once the light is gone
+// (VC_LIGHT_OPAQUE), the rest are skipped.
 fn vc_light_depth(p: vec3<f32>, sun_dir: vec3<f32>, cover: f32, high: bool, footprint: f32) -> f32 {
     // The cone's two axes across the sun ray; recomputed per call rather
     // than held through the march's loop (no measurable difference).
     let cone_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sun_dir.y) > 0.9);
     let cone_u = normalize(cross(sun_dir, cone_ref));
-    let cone_v = cross(sun_dir, cone_u);
+    let cone_v0 = cross(sun_dir, cone_u);
+    let cone_v = select(cone_v0, -cone_v0, cone_v0.y > 0.0);
     var od = 0.0;
     var lt = 0.0;
     var ls = VC_LIGHT_FIRST;
     var k = vec2<f32>(1.0, 0.0);
     for (var j = 0; j < VC_LIGHT_STEPS; j = j + 1) {
         let mid = lt + ls * 0.5;
-        let lp = p + sun_dir * mid + (cone_u * k.x + cone_v * k.y) * (VC_LIGHT_CONE * mid);
+        let lp = p + sun_dir * mid + (cone_u * k.x + cone_v * max(k.y, 0.0)) * (VC_LIGHT_CONE * mid);
         // The first steps see the detail (high quality), so the small
         // billows shade each other; further out it would be lost in the long
         // steps. A level coarser: the steps outgrow a pixel.
         let with_detail = high && j < VC_LIGHT_DETAIL;
-        var ld = 0.0;
-        if (j < VC_LIGHT_NOISE) {
-            ld = vc_density(lp, cover, with_detail, 0.0, footprint + 1.0, 0.0);
-        } else {
-            ld = vc_map_density(lp, cover, footprint + 1.0);
-        }
+        let ld = vc_density(lp, cover, with_detail, 0.0, footprint + 1.0, 0.0);
         od = od + ld * VC_SIGMA * ls;
         lt = lt + ls;
         ls = ls * VC_LIGHT_GROWTH;
         k = vec2<f32>(k.x * VC_LIGHT_TURN.x - k.y * VC_LIGHT_TURN.y, k.x * VC_LIGHT_TURN.y + k.y * VC_LIGHT_TURN.x);
         if (od > VC_LIGHT_OPAQUE) { break; }
     }
-    if (od > VC_LIGHT_OPAQUE) { return od; }
-    let fp = p + sun_dir * (lt + VC_LIGHT_FINAL * 0.5);
-    return od + vc_map_density(fp, cover, footprint + 2.0) * VC_SIGMA * VC_LIGHT_FINAL;
-}
-
-// vc_density from the cloud maps alone, eroded by the shape noise's mean
-// instead of the noise itself: for a sample long enough (VC_LIGHT_FINAL) to
-// average the noise away, at a fraction of the reads (no displacement, no 3D
-// noise).
-fn vc_map_density(p: vec3<f32>, cover: f32, footprint: f32) -> f32 {
-    let h = (p.y - vc_base()) / u.volume.y;
-    if (h <= 0.0 || h >= 1.0) { return 0.0; }
-    let drift = cloud_drift(u.wind.xy, u.intensity.y, u.cloud.w);
-    let q = p - vec3<f32>(drift.x, 0.0, drift.y);
-    let cov_lod = max(footprint + log2(u.quality.z * f32(textureDimensions(cloud_coverage_tex).x)), 0.0);
-    let c = cloud_map_coverage(cloud_coverage_tex, cloud_noise_samp, q.xz, u.quality.z, cov_lod, cover);
-    let lut = vc_height_lut(h);
-    let d = cloud_map_density(u.shape, lut.rg, c);
-    if (d <= 0.0) { return 0.0; }
-    let e = min(lut.b * VC_EROSION_GAIN, 1.0) * VC_SHAPE_MEAN;
-    return clamp((d - e) / max(1.0 - e, 1e-3), 0.0, 1.0) * u.volume.z;
+    return od;
 }
 
 // March the slab along `dir` from `cam`, wherever the camera is: below it,

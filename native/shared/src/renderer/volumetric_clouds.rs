@@ -1211,16 +1211,22 @@ mod tests {
     }
 
     #[test]
-    fn the_light_march_is_a_cone_of_six_and_one_long_sample() {
-        // Nubis 2017: a low sun's light path runs sideways through the
-        // cloud; samples spread over a cone toward the sun average the
-        // density round that path, so each ray's light carries less noise
-        // than five samples on one line.
+    fn the_light_march_is_a_cone_of_six_that_never_rises_above_the_sun_ray() {
+        // Nubis 2017: samples spread round the light's path average the
+        // density there, so each ray's light carries less noise than samples
+        // on one line. With the sun just under the horizon the lit part of a
+        // belly is a skin a few metres thick: a sample lifted above the sun
+        // ray lands deep in the deck and turned the sunset undersides dark
+        // (results/T4-fix.md), so the cone's offsets never point up.
         let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
         assert!(src.contains("const VC_LIGHT_STEPS: i32 = 6;"));
         let light = shader_fn("vc_light_depth");
         assert!(light.contains("VC_LIGHT_CONE"), "the samples spread across a cone");
-        assert!(light.contains("VC_LIGHT_FINAL"), "one long sample past the cone");
+        assert!(light.contains("let cone_v = select(cone_v0, -cone_v0, cone_v0.y > 0.0);"), "cone_v points down");
+        assert!(light.contains("max(k.y, 0.0)"), "offsets that would rise are laid level");
+        // No long sample past the cone: it doubled the light's reach and
+        // darkened the low-sun bellies further.
+        assert!(!light.contains("VC_LIGHT_FINAL"));
         // The same cone every frame: no frame counter, blue noise or jitter
         // moves it (a moving light sample flickered the sunlit rims).
         for moving in ["u.intensity.w", "vc_blue_noise", "jitter"] {
@@ -1233,36 +1239,20 @@ mod tests {
 
     #[test]
     fn the_light_march_stops_once_the_sun_is_gone() {
-        // The cone's two extra samples are paid for by not taking the ones
-        // that cannot change the light: past VC_LIGHT_OPAQUE even the
-        // multiple-scattering octave that reaches furthest is dark.
+        // Past VC_LIGHT_OPAQUE even the multiple-scattering octave that
+        // reaches furthest is dark: the remaining samples cannot change it.
         let light = shader_fn("vc_light_depth");
         assert!(light.contains("if (od > VC_LIGHT_OPAQUE) { break; }"));
-        assert!(light.contains("if (od > VC_LIGHT_OPAQUE) { return od; }"), "nor the long sample");
     }
 
     #[test]
-    fn the_far_cone_samples_read_the_maps_alone() {
-        // Nubis's cheap samples: the cone spreads the far ones over tens to
-        // hundreds of metres, wider than the noise's billows, so they read the
-        // maps alone; their full reads cost more than T3's whole light march.
+    fn every_light_sample_reads_the_noise() {
+        // Samples from the maps alone followed the smooth coverage map, and
+        // the grey undersides showed its level lines as contour rings.
         let light = shader_fn("vc_light_depth");
-        assert!(light.contains("if (j < VC_LIGHT_NOISE) {"));
-        assert!(light.contains("ld = vc_map_density(lp, cover, footprint + 1.0);"));
-        assert!(super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL.contains("const VC_LIGHT_NOISE: i32 = 2;"));
-    }
-
-    #[test]
-    fn the_long_light_sample_reads_the_maps_without_the_noise() {
-        // 640 m long, it averages the noise away: the coverage and height
-        // LUT alone, eroded by the noise's mean, at a fraction of the cost.
-        let light = shader_fn("vc_light_depth");
-        assert!(light.contains("vc_map_density(fp, cover, footprint + 2.0) * VC_SIGMA * VC_LIGHT_FINAL"));
-        let map = shader_fn("vc_map_density");
-        assert!(map.contains("cloud_map_coverage(") && map.contains("vc_height_lut("));
-        for noise in ["cloud_shape_tex", "cloud_detail_tex", "cloud_displacement_tex"] {
-            assert!(!map.contains(noise), "vc_map_density does not read {noise}");
-        }
+        assert!(light.contains("let ld = vc_density(lp, cover, with_detail, 0.0, footprint + 1.0, 0.0);"));
+        assert!(!light.contains("vc_map_density"));
+        assert!(!super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL.contains("fn vc_map_density("));
     }
 
     #[test]
