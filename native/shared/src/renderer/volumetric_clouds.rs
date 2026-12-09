@@ -32,7 +32,8 @@
 //! 1, the temporal targets.
 //!
 //! 3. `cloud_shadow` marches the clouds' transmittance toward the sun into a
-//!    top-down map round the camera ([`CloudShadowMap`]), which the ground's
+//!    top-down map round the camera ([`CloudShadowMap`]), and
+//!    `cloud_shadow_blur` blurs it (RDR2 slide 56) into the map the ground's
 //!    cloud shadow reads (lighting group 1).
 //!
 //! Geometry still draws over the clouds, as it does over the sky: clouds in
@@ -90,16 +91,60 @@ const SHADOW_MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// (`vc_base` in the sky shader).
 const BAND_BELOW_DECK: f32 = 0.4;
 
+/// Profiler label of the shadow map's blur pass.
+const SHADOW_BLUR_LABEL: &str = "cloud_shadow_blur";
+
+/// Blurs the marched shadow map into the one the ground reads (RDR2 slide
+/// 56): a 5x5 binomial, [1 4 6 4 1] / 16 each way, from 3x3 bilinear taps.
+/// Unblurred, a shadow's edge was a staircase of 31 m texels, and the
+/// texels along it flickered as the clouds drifted through them.
+const SHADOW_BLUR_WGSL: &str = "
+@group(0) @binding(0) var src_map: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+// Texels 1 and 2 to a side (weights 4 and 1) as one bilinear tap between them.
+const BLUR_TAP: f32 = 1.2;
+const BLUR_SIDE: f32 = 0.3125;
+const BLUR_MIDDLE: f32 = 0.375;
+
+@vertex
+fn blur_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn blur_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let texel = 1.0 / vec2<f32>(textureDimensions(src_map));
+    let uv = pos.xy * texel;
+    let w = vec3<f32>(BLUR_SIDE, BLUR_MIDDLE, BLUR_SIDE);
+    var sum = 0.0;
+    for (var y = 0; y < 3; y = y + 1) {
+        for (var x = 0; x < 3; x = x + 1) {
+            let o = vec2<f32>(f32(x - 1), f32(y - 1)) * BLUR_TAP;
+            sum = sum + w[x] * w[y] * textureSampleLevel(src_map, src_samp, uv + o * texel, 0.0).r;
+        }
+    }
+    return vec4<f32>(sum, 0.0, 0.0, 1.0);
+}
+";
+
 /// The clouds' shadow on the ground: their transmittance toward the sun, per
 /// point of the band's base, round the camera. Drawn each frame the
-/// volumetric clouds are; the lighting group binds it, so it lives as long as
-/// the renderer and starts out clear (1 everywhere).
+/// volumetric clouds are, into `raw_view`, then blurred into `view`; the
+/// lighting group binds `view`, so it lives as long as the renderer and
+/// starts out clear (1 everywhere).
 pub(super) struct CloudShadowMap {
-    /// Kept for its view.
-    _texture: wgpu::Texture,
+    /// Kept for their views.
+    _textures: [wgpu::Texture; 2],
     pub(super) view: wgpu::TextureView,
+    /// What `cloud_shadow_fs` marches, before the blur.
+    raw_view: wgpu::TextureView,
     /// Linear, clamped: the ground fades the shadow out before the edge.
     pub(super) sampler: wgpu::Sampler,
+    blur_pipeline: wgpu::RenderPipeline,
+    /// Binds `raw_view` for the blur.
+    blur_bind_group: wgpu::BindGroup,
     /// World xz of the map's centre on the band's base, this frame.
     pub(super) origin: [f32; 2],
 }
@@ -107,18 +152,22 @@ pub(super) struct CloudShadowMap {
 impl CloudShadowMap {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let size = wgpu::Extent3d { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE, depth_or_array_layers: 1 };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("cloud_shadow_map"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SHADOW_MAP_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let map = |label: &'static str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SHADOW_MAP_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let texture = map("cloud_shadow_map");
+        let raw = map("cloud_shadow_map_raw");
         let one = half::f16::from_f32(1.0).to_le_bytes();
         let clear: Vec<u8> = one.iter().copied().cycle().take((SHADOW_MAP_SIZE * SHADOW_MAP_SIZE * 2) as usize).collect();
         queue.write_texture(
@@ -137,6 +186,7 @@ impl CloudShadowMap {
             size,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let raw_view = raw.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cloud_shadow_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -145,7 +195,99 @@ impl CloudShadowMap {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Self { _texture: texture, view, sampler, origin: [0.0; 2] }
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cloud_shadow_blur_shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_BLUR_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cloud_shadow_blur_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let blur_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cloud_shadow_blur_bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&raw_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cloud_shadow_blur_layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cloud_shadow_blur_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("blur_vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("blur_fs"),
+                targets: &[Some(SHADOW_MAP_FORMAT.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            _textures: [texture, raw],
+            view,
+            raw_view,
+            sampler,
+            blur_pipeline,
+            blur_bind_group,
+            origin: [0.0; 2],
+        }
+    }
+
+    /// Blur the map just marched into `raw_view` into `view`.
+    fn blur(&self, encoder: &mut wgpu::CommandEncoder, profiler: &mut crate::profiler::Profiler) {
+        profiler.begin(SHADOW_BLUR_LABEL);
+        {
+            let ts = profiler.pass_timestamp_writes(SHADOW_BLUR_LABEL);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(SHADOW_BLUR_LABEL),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.blur_pipeline);
+            pass.set_bind_group(0, &self.blur_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        profiler.end(SHADOW_BLUR_LABEL);
     }
 }
 
@@ -700,7 +842,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cloud_shadow"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.cloud_shadow_map.view,
+                    view: &self.cloud_shadow_map.raw_view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -718,6 +860,7 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         profiler.end("cloud_shadow");
+        self.cloud_shadow_map.blur(encoder, profiler);
 
         vc.prev_basis = basis;
         vc.prev_cloud_time = cloud_time;
@@ -1021,6 +1164,32 @@ mod tests {
     }
 
     #[test]
+    fn the_ground_reads_the_shadow_map_blurred() {
+        // RDR2 slide 56: the shadow map is blurred before the ground reads
+        // it, so a shadow's edge is soft and steady, not a texel staircase.
+        let module = wgpu::naga::front::wgsl::parse_str(SHADOW_BLUR_WGSL).expect("the shadow blur parses");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("the shadow blur validates");
+        // A 5x5 binomial ([1 4 6 4 1] / 16 each way) from 3x3 bilinear taps:
+        // the side tap sits between texels 1 and 2, its weight split 4:1.
+        assert!(SHADOW_BLUR_WGSL.contains("const BLUR_TAP: f32 = 1.2;"));
+        assert!(SHADOW_BLUR_WGSL.contains("const BLUR_SIDE: f32 = 0.3125;"));
+        assert!(SHADOW_BLUR_WGSL.contains("const BLUR_MIDDLE: f32 = 0.375;"));
+        let (tap, side) = (1.2f32, 0.3125f32);
+        let near = side * (2.0 - tap);
+        let far = side * (tap - 1.0);
+        for (got, want) in [(far, 1.0), (near, 4.0), (0.375, 6.0)] {
+            assert!((got - want / 16.0).abs() < 1e-6, "{got} vs {want}/16");
+        }
+        // The march writes a raw map, the blur the one the lighting binds.
+        assert_eq!(SHADOW_BLUR_LABEL, "cloud_shadow_blur");
+    }
+
+    #[test]
     fn quality_is_high_or_low() {
         assert_eq!(quality_uniform(1.0)[0], 1.0);
         assert_eq!(quality_uniform(0.0)[0], 0.0);
@@ -1036,8 +1205,64 @@ mod tests {
         // steps and the crease probe only when high.
         let march = shader_fn("vc_march");
         assert!(march.contains("let high = vc_high_quality();"));
-        assert!(march.contains("high && j < VC_LIGHT_DETAIL"));
+        assert!(march.contains("vc_light_depth(p, sun_dir, cover, high, footprint)"));
+        assert!(shader_fn("vc_light_depth").contains("high && j < VC_LIGHT_DETAIL"));
         assert!(march.contains("if (high) {"));
+    }
+
+    #[test]
+    fn the_light_march_is_a_cone_of_six_and_one_long_sample() {
+        // Nubis 2017: a low sun's light path runs sideways through the
+        // cloud; samples spread over a cone toward the sun average the
+        // density round that path, so each ray's light carries less noise
+        // than five samples on one line.
+        let src = super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL;
+        assert!(src.contains("const VC_LIGHT_STEPS: i32 = 6;"));
+        let light = shader_fn("vc_light_depth");
+        assert!(light.contains("VC_LIGHT_CONE"), "the samples spread across a cone");
+        assert!(light.contains("VC_LIGHT_FINAL"), "one long sample past the cone");
+        // The same cone every frame: no frame counter, blue noise or jitter
+        // moves it (a moving light sample flickered the sunlit rims).
+        for moving in ["u.intensity.w", "vc_blue_noise", "jitter"] {
+            assert!(!light.contains(moving), "the cone does not read {moving}");
+        }
+        let march = shader_fn("vc_march");
+        assert!(march.contains("vc_light_depth("));
+        assert!(!march.contains("ls = ls * VC_LIGHT_GROWTH;"), "the line of steps is gone from the march");
+    }
+
+    #[test]
+    fn the_light_march_stops_once_the_sun_is_gone() {
+        // The cone's two extra samples are paid for by not taking the ones
+        // that cannot change the light: past VC_LIGHT_OPAQUE even the
+        // multiple-scattering octave that reaches furthest is dark.
+        let light = shader_fn("vc_light_depth");
+        assert!(light.contains("if (od > VC_LIGHT_OPAQUE) { break; }"));
+        assert!(light.contains("if (od > VC_LIGHT_OPAQUE) { return od; }"), "nor the long sample");
+    }
+
+    #[test]
+    fn the_far_cone_samples_read_the_maps_alone() {
+        // Nubis's cheap samples: the cone spreads the far ones over tens to
+        // hundreds of metres, wider than the noise's billows, so they read the
+        // maps alone; their full reads cost more than T3's whole light march.
+        let light = shader_fn("vc_light_depth");
+        assert!(light.contains("if (j < VC_LIGHT_NOISE) {"));
+        assert!(light.contains("ld = vc_map_density(lp, cover, footprint + 1.0);"));
+        assert!(super::super::shaders::PROCEDURAL_SKY_SHADER_WGSL.contains("const VC_LIGHT_NOISE: i32 = 2;"));
+    }
+
+    #[test]
+    fn the_long_light_sample_reads_the_maps_without_the_noise() {
+        // 640 m long, it averages the noise away: the coverage and height
+        // LUT alone, eroded by the noise's mean, at a fraction of the cost.
+        let light = shader_fn("vc_light_depth");
+        assert!(light.contains("vc_map_density(fp, cover, footprint + 2.0) * VC_SIGMA * VC_LIGHT_FINAL"));
+        let map = shader_fn("vc_map_density");
+        assert!(map.contains("cloud_map_coverage(") && map.contains("vc_height_lut("));
+        for noise in ["cloud_shape_tex", "cloud_detail_tex", "cloud_displacement_tex"] {
+            assert!(!map.contains(noise), "vc_map_density does not read {noise}");
+        }
     }
 
     #[test]
@@ -1062,9 +1287,9 @@ mod tests {
     fn light_steps_are_not_jittered() {
         // A jittered first light step (longer than the light's mean free
         // path) made sunlit rims flash from frame to frame.
-        let march = shader_fn("vc_march");
-        assert!(march.contains("lt + ls * 0.5"));
-        assert!(!march.contains("light_jitter"));
+        let light = shader_fn("vc_light_depth");
+        assert!(light.contains("let mid = lt + ls * 0.5;"));
+        assert!(!light.contains("light_jitter"));
     }
 
     #[test]
