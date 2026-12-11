@@ -1,4 +1,5 @@
-//! Tileable 3D noise for the volumetric cloud layer, baked once on the CPU.
+//! Tileable 3D noise for the volumetric cloud layer, made on the GPU
+//! (`cloud_noise_gen.rs`) from `VolumeNoise` settings.
 //!
 //! The volume's coverage still comes from the one 2D cloud field in
 //! `shaders/common/clouds.wgsl` (so the ground's cloud shadows keep matching
@@ -20,8 +21,11 @@
 //! noise far below its frequency, and the march's per-frame jitter turned
 //! that aliasing into sparkle along the edges. The shader picks the level
 //! from the pixel's footprint (`vc_density` in shaders/env.rs).
-//! Baked on the CPU, split over threads, because the result is testable here
-//! and it costs a few tens of milliseconds once at startup.
+//!
+//! They were baked here on the CPU at startup (~0.4 s over every core); the
+//! GPU makes them in a few milliseconds and again whenever a dev panel moves
+//! a setting. The CPU version stays as the test oracle (`oracle`): the GPU
+//! output is checked against it texel for texel.
 //!
 //! Also a 64² blue-noise tile (R8, no mips) for the march's per-pixel ray
 //! offset; see `blue_noise`.
@@ -30,6 +34,11 @@ pub(super) const SHAPE_SIZE: u32 = 128;
 pub(super) const DETAIL_SIZE: u32 = 64;
 pub(super) const WARP_SIZE: u32 = 64;
 pub(super) const BLUE_NOISE_SIZE: u32 = 64;
+/// The 3D textures in `CloudNoise` order (also `VolumeNoise::params`' index).
+pub(super) const VOLUME_SIZES: [u32; 3] = [SHAPE_SIZE, DETAIL_SIZE, WARP_SIZE];
+/// Most cells per tile a setting may ask for (a Worley fractal's finest
+/// octave is four times that).
+pub(super) const MAX_NOISE_CELLS: u32 = 32;
 
 /// A 32-bit integer hash (PCG output permutation) of three lattice
 /// coordinates: the noise is a pure function of position.
@@ -48,196 +57,357 @@ fn unit(h: u32) -> f32 {
     (h & 0x00ff_ffff) as f32 / 16_777_216.0
 }
 
-fn wrap(i: i32, period: i32) -> i32 {
-    i.rem_euclid(period)
+/// What one channel of a noise texture holds (`VolumeParams::kind`).
+pub(super) const KIND_ONE: u32 = 0;
+pub(super) const KIND_WORLEY: u32 = 1;
+pub(super) const KIND_PERLIN: u32 = 2;
+/// Perlin fBm remapped by channel 1's Worley fBm (the shape's R).
+pub(super) const KIND_PERLIN_WORLEY: u32 = 3;
+
+/// The settings the three noise textures are made from. The defaults are
+/// the noise the clouds were tuned on (the old CPU bake, exactly).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct VolumeNoise {
+    /// Shifts every channel's hash seed; 0 is the tuned noise.
+    pub(super) seed: u32,
+    /// Shape R: Perlin cells per tile at its broadest octave.
+    pub(super) shape_perlin_cells: u32,
+    /// Shape G, B, A: Worley cells per tile (G also shapes R).
+    pub(super) shape_worley_cells: [u32; 3],
+    /// How much shape G's Worley carves R: 0 pure Perlin, 1 the tuned mix.
+    pub(super) shape_blend: f32,
+    /// Detail R, G, B: Worley cells per tile.
+    pub(super) detail_cells: [u32; 3],
+    /// Warp: Perlin cells per tile, all four channels.
+    pub(super) warp_cells: u32,
+    /// Each Worley fBm's three octave weights (1x, 2x, 4x the cells).
+    pub(super) worley_weights: [f32; 3],
+    /// Each Perlin fBm's amplitude from one octave to the next.
+    pub(super) perlin_gain: f32,
 }
 
-fn fade(t: f32) -> f32 {
-    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+impl Default for VolumeNoise {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            shape_perlin_cells: 4,
+            shape_worley_cells: [4, 8, 16],
+            shape_blend: 1.0,
+            detail_cells: [2, 4, 8],
+            warp_cells: 2,
+            worley_weights: [0.625, 0.25, 0.125],
+            perlin_gain: 0.5,
+        }
+    }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+/// One texture's channels as the generator (and the oracle) reads them.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct VolumeParams {
+    /// KIND_* per channel.
+    pub(super) kind: [u32; 4],
+    /// Cells per tile per channel.
+    pub(super) cells: [u32; 4],
+    /// Hash seed per channel (a fractal's octave k adds its own offset).
+    pub(super) seed: [u32; 4],
+    /// Worley octave weights xyz, Perlin gain w.
+    pub(super) weights: [f32; 4],
+    /// x: shape blend.
+    pub(super) f: [f32; 4],
 }
 
-/// Gradient noise at `p` (lattice units) that repeats every `period` cells.
-/// Roughly -1..1.
-fn perlin(p: [f32; 3], period: i32, seed: u32) -> f32 {
-    let i = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
-    let f = [p[0] - i[0] as f32, p[1] - i[1] as f32, p[2] - i[2] as f32];
-    let grad = |dx: i32, dy: i32, dz: i32| -> f32 {
-        let h = hash3(wrap(i[0] + dx, period), wrap(i[1] + dy, period), wrap(i[2] + dz, period), seed);
-        // One of the 12 cube-edge gradients.
-        let (gx, gy, gz) = match h % 12 {
-            0 => (1.0, 1.0, 0.0),
-            1 => (-1.0, 1.0, 0.0),
-            2 => (1.0, -1.0, 0.0),
-            3 => (-1.0, -1.0, 0.0),
-            4 => (1.0, 0.0, 1.0),
-            5 => (-1.0, 0.0, 1.0),
-            6 => (1.0, 0.0, -1.0),
-            7 => (-1.0, 0.0, -1.0),
-            8 => (0.0, 1.0, 1.0),
-            9 => (0.0, -1.0, 1.0),
-            10 => (0.0, 1.0, -1.0),
-            _ => (0.0, -1.0, -1.0),
-        };
-        gx * (f[0] - dx as f32) + gy * (f[1] - dy as f32) + gz * (f[2] - dz as f32)
-    };
-    let u = [fade(f[0]), fade(f[1]), fade(f[2])];
-    let x00 = lerp(grad(0, 0, 0), grad(1, 0, 0), u[0]);
-    let x10 = lerp(grad(0, 1, 0), grad(1, 1, 0), u[0]);
-    let x01 = lerp(grad(0, 0, 1), grad(1, 0, 1), u[0]);
-    let x11 = lerp(grad(0, 1, 1), grad(1, 1, 1), u[0]);
-    lerp(lerp(x00, x10, u[1]), lerp(x01, x11, u[1]), u[2])
+fn whole(v: f64, name: &str, min: u32, max: u32) -> Result<u32, String> {
+    if v.is_finite() && v.fract() == 0.0 && v >= min as f64 && v <= max as f64 {
+        Ok(v as u32)
+    } else {
+        Err(format!("{name} {v}: expected a whole number {min} to {max}"))
+    }
 }
 
-/// Inverted cellular noise: 1 at a feature point, falling to 0 a cell away.
-/// One jittered point per cell, `cells` cells per tile.
-fn worley(p: [f32; 3], cells: i32, seed: u32) -> f32 {
-    let i = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
-    let mut best = f32::MAX;
-    for dz in -1..=1 {
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let c = [i[0] + dx, i[1] + dy, i[2] + dz];
-                let h = hash3(wrap(c[0], cells), wrap(c[1], cells), wrap(c[2], cells), seed);
-                let q = [
-                    c[0] as f32 + unit(h),
-                    c[1] as f32 + unit(hash3(h as i32, 1, 0, seed)),
-                    c[2] as f32 + unit(hash3(h as i32, 2, 0, seed)),
-                ];
-                let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
-                best = best.min(d);
+fn within(v: f64, name: &str, min: f64, max: f64) -> Result<f32, String> {
+    if v.is_finite() && v >= min && v <= max {
+        Ok(v as f32)
+    } else {
+        Err(format!("{name} {v}: expected {min} to {max}"))
+    }
+}
+
+impl VolumeNoise {
+    /// From the FFI's numbers: seed, shape Perlin cells, shape Worley G/B/A
+    /// cells, shape blend, detail R/G/B cells, warp cells, Worley weights
+    /// 1/2/4x, Perlin gain. Why not, naming the value, when one is out of
+    /// range.
+    pub(super) fn from_args(a: [f64; 14]) -> Result<Self, String> {
+        let cells = |v: f64, name: &str| whole(v, name, 1, MAX_NOISE_CELLS);
+        Ok(Self {
+            seed: whole(a[0], "seed", 0, 65535)?,
+            shape_perlin_cells: cells(a[1], "shape perlin cells")?,
+            shape_worley_cells: [
+                cells(a[2], "shape worley G cells")?,
+                cells(a[3], "shape worley B cells")?,
+                cells(a[4], "shape worley A cells")?,
+            ],
+            shape_blend: within(a[5], "shape blend", 0.0, 1.0)?,
+            detail_cells: [
+                cells(a[6], "detail R cells")?,
+                cells(a[7], "detail G cells")?,
+                cells(a[8], "detail B cells")?,
+            ],
+            warp_cells: cells(a[9], "warp cells")?,
+            worley_weights: [
+                within(a[10], "worley weight 1", 0.0, 2.0)?,
+                within(a[11], "worley weight 2", 0.0, 2.0)?,
+                within(a[12], "worley weight 3", 0.0, 2.0)?,
+            ],
+            perlin_gain: within(a[13], "perlin gain", 0.0, 1.0)?,
+        })
+    }
+
+    /// Texture `volume`'s channels (0 shape, 1 detail, 2 warp).
+    pub(super) fn params(&self, volume: usize) -> VolumeParams {
+        // Far enough apart that no channel's octaves meet another's.
+        let seed = |base: u32| base.wrapping_add(self.seed.wrapping_mul(1000));
+        let w = self.worley_weights;
+        let weights = [w[0], w[1], w[2], self.perlin_gain];
+        match volume {
+            0 => {
+                let c = self.shape_worley_cells;
+                VolumeParams {
+                    kind: [KIND_PERLIN_WORLEY, KIND_WORLEY, KIND_WORLEY, KIND_WORLEY],
+                    cells: [self.shape_perlin_cells, c[0], c[1], c[2]],
+                    seed: [seed(3), seed(11), seed(23), seed(37)],
+                    weights,
+                    f: [self.shape_blend, 0.0, 0.0, 0.0],
+                }
+            }
+            1 => {
+                let c = self.detail_cells;
+                VolumeParams {
+                    kind: [KIND_WORLEY, KIND_WORLEY, KIND_WORLEY, KIND_ONE],
+                    cells: [c[0], c[1], c[2], 1],
+                    seed: [seed(51), seed(61), seed(71), 0],
+                    weights,
+                    f: [0.0; 4],
+                }
+            }
+            _ => {
+                let c = self.warp_cells;
+                VolumeParams {
+                    kind: [KIND_PERLIN; 4],
+                    cells: [c; 4],
+                    seed: [seed(101), seed(211), seed(307), seed(401)],
+                    weights,
+                    f: [0.0; 4],
+                }
             }
         }
     }
-    (1.0 - best.sqrt()).clamp(0.0, 1.0)
 }
 
-/// Worley fBm over three octaves starting at `cells` cells per tile, at
-/// `t` (0..1 tile coordinates).
-fn worley_fbm(t: [f32; 3], cells: i32, seed: u32) -> f32 {
-    let mut v = 0.0;
-    for (octave, weight) in [(1, 0.625), (2, 0.25), (4, 0.125)] {
-        let n = cells * octave;
-        let s = n as f32;
-        v += weight * worley([t[0] * s, t[1] * s, t[2] * s], n, seed.wrapping_add(octave as u32));
+/// The noise on the CPU, as it was baked before the GPU took over: the
+/// reference the GPU output is tested against.
+#[cfg(test)]
+pub(super) mod oracle {
+    use super::*;
+
+    fn wrap(i: i32, period: i32) -> i32 {
+        i.rem_euclid(period)
     }
-    v
-}
 
-/// Perlin fBm, stretched over 0..1, starting at `period` cells per tile.
-fn perlin_fbm(t: [f32; 3], period: i32, seed: u32) -> f32 {
-    let mut v = 0.0;
-    let mut amp = 0.5;
-    let mut total = 0.0;
-    for octave in 0..4 {
-        let n = period << octave;
-        let s = n as f32;
-        v += amp * perlin([t[0] * s, t[1] * s, t[2] * s], n, seed.wrapping_add(octave));
-        total += amp;
-        amp *= 0.5;
+    fn fade(t: f32) -> f32 {
+        t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
     }
-    // Gradient fBm stays within about ±0.35 of its middle; stretch it so
-    // the Perlin-Worley channel carries real contrast into the shader.
-    (v / total * 1.3 + 0.5).clamp(0.0, 1.0)
-}
 
-fn remap(v: f32, lo: f32, hi: f32) -> f32 {
-    ((v - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0)
-}
+    fn lerp(a: f32, b: f32, t: f32) -> f32 {
+        a + (b - a) * t
+    }
 
-/// The shape texture's four channels at `t` (0..1 tile coordinates).
-pub(super) fn shape_texel(t: [f32; 3]) -> [f32; 4] {
-    let w = worley_fbm(t, 4, 11);
-    let perlin_worley = remap(perlin_fbm(t, 4, 3), w - 1.0, 1.0);
-    [perlin_worley, w, worley_fbm(t, 8, 23), worley_fbm(t, 16, 37)]
-}
+    /// Gradient noise at `p` (lattice units) that repeats every `period` cells.
+    /// Roughly -1..1.
+    fn perlin(p: [f32; 3], period: i32, seed: u32) -> f32 {
+        let i = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+        let f = [p[0] - i[0] as f32, p[1] - i[1] as f32, p[2] - i[2] as f32];
+        let grad = |dx: i32, dy: i32, dz: i32| -> f32 {
+            let h = hash3(wrap(i[0] + dx, period), wrap(i[1] + dy, period), wrap(i[2] + dz, period), seed);
+            // One of the 12 cube-edge gradients.
+            let (gx, gy, gz) = match h % 12 {
+                0 => (1.0, 1.0, 0.0),
+                1 => (-1.0, 1.0, 0.0),
+                2 => (1.0, -1.0, 0.0),
+                3 => (-1.0, -1.0, 0.0),
+                4 => (1.0, 0.0, 1.0),
+                5 => (-1.0, 0.0, 1.0),
+                6 => (1.0, 0.0, -1.0),
+                7 => (-1.0, 0.0, -1.0),
+                8 => (0.0, 1.0, 1.0),
+                9 => (0.0, -1.0, 1.0),
+                10 => (0.0, 1.0, -1.0),
+                _ => (0.0, -1.0, -1.0),
+            };
+            gx * (f[0] - dx as f32) + gy * (f[1] - dy as f32) + gz * (f[2] - dz as f32)
+        };
+        let u = [fade(f[0]), fade(f[1]), fade(f[2])];
+        let x00 = lerp(grad(0, 0, 0), grad(1, 0, 0), u[0]);
+        let x10 = lerp(grad(0, 1, 0), grad(1, 1, 0), u[0]);
+        let x01 = lerp(grad(0, 0, 1), grad(1, 0, 1), u[0]);
+        let x11 = lerp(grad(0, 1, 1), grad(1, 1, 1), u[0]);
+        lerp(lerp(x00, x10, u[1]), lerp(x01, x11, u[1]), u[2])
+    }
 
-/// The detail texture's channels at `t` (0..1 tile coordinates).
-pub(super) fn detail_texel(t: [f32; 3]) -> [f32; 4] {
-    [worley_fbm(t, 2, 51), worley_fbm(t, 4, 61), worley_fbm(t, 8, 71), 1.0]
-}
+    /// Inverted cellular noise: 1 at a feature point, falling to 0 a cell away.
+    /// One jittered point per cell, `cells` cells per tile.
+    fn worley(p: [f32; 3], cells: i32, seed: u32) -> f32 {
+        let i = [p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32];
+        let mut best = f32::MAX;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let c = [i[0] + dx, i[1] + dy, i[2] + dz];
+                    let h = hash3(wrap(c[0], cells), wrap(c[1], cells), wrap(c[2], cells), seed);
+                    let q = [
+                        c[0] as f32 + unit(h),
+                        c[1] as f32 + unit(hash3(h as i32, 1, 0, seed)),
+                        c[2] as f32 + unit(hash3(h as i32, 2, 0, seed)),
+                    ];
+                    let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
+                    best = best.min(d);
+                }
+            }
+        }
+        (1.0 - best.sqrt()).clamp(0.0, 1.0)
+    }
 
-/// The warp texture's channels at `t`: four unrelated Perlin fBm fields,
-/// two cells per tile at their broadest (four texels per cell at the finest).
-pub(super) fn warp_texel(t: [f32; 3]) -> [f32; 4] {
-    [perlin_fbm(t, 2, 101), perlin_fbm(t, 2, 211), perlin_fbm(t, 2, 307), perlin_fbm(t, 2, 401)]
-}
+    /// Worley fBm over three octaves starting at `cells` cells per tile, at
+    /// `t` (0..1 tile coordinates).
+    fn worley_fbm(t: [f32; 3], cells: i32, seed: u32, weights: [f32; 4]) -> f32 {
+        let mut v = 0.0;
+        for (k, octave) in [1, 2, 4].into_iter().enumerate() {
+            let n = cells * octave;
+            let s = n as f32;
+            v += weights[k] * worley([t[0] * s, t[1] * s, t[2] * s], n, seed.wrapping_add(octave as u32));
+        }
+        v
+    }
 
-/// Bake `size`³ RGBA8 texels of `texel` (texel centres), z-slices split
-/// over the available threads.
-pub(super) fn bake(size: u32, texel: fn([f32; 3]) -> [f32; 4]) -> Vec<u8> {
-    let n = size as usize;
-    let slice = n * n * 4;
-    let mut out = vec![0u8; slice * n];
-    let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(n);
-    let per = n.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (chunk_index, chunk) in out.chunks_mut(slice * per).enumerate() {
-            scope.spawn(move || {
-                for (zi, z_slice) in chunk.chunks_mut(slice).enumerate() {
-                    let z = chunk_index * per + zi;
-                    for y in 0..n {
-                        for x in 0..n {
-                            let t = [
-                                (x as f32 + 0.5) / n as f32,
-                                (y as f32 + 0.5) / n as f32,
-                                (z as f32 + 0.5) / n as f32,
-                            ];
-                            let v = texel(t);
-                            let o = (y * n + x) * 4;
-                            for c in 0..4 {
-                                z_slice[o + c] = (v[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    /// Perlin fBm, stretched over 0..1, starting at `period` cells per tile.
+    fn perlin_fbm(t: [f32; 3], period: i32, seed: u32, gain: f32) -> f32 {
+        let mut v = 0.0;
+        let mut amp = 0.5;
+        let mut total = 0.0;
+        for octave in 0..4 {
+            let n = period << octave;
+            let s = n as f32;
+            v += amp * perlin([t[0] * s, t[1] * s, t[2] * s], n, seed.wrapping_add(octave));
+            total += amp;
+            amp *= gain;
+        }
+        // Gradient fBm stays within about ±0.35 of its middle; stretch it so
+        // the Perlin-Worley channel carries real contrast into the shader.
+        (v / total * 1.3 + 0.5).clamp(0.0, 1.0)
+    }
+
+    fn remap(v: f32, lo: f32, hi: f32) -> f32 {
+        ((v - lo) / (hi - lo).max(1e-4)).clamp(0.0, 1.0)
+    }
+
+    fn channel(p: &VolumeParams, c: usize, t: [f32; 3]) -> f32 {
+        let (cells, seed) = (p.cells[c] as i32, p.seed[c]);
+        match p.kind[c] {
+            KIND_WORLEY => worley_fbm(t, cells, seed, p.weights),
+            KIND_PERLIN => perlin_fbm(t, cells, seed, p.weights[3]),
+            _ => 1.0,
+        }
+    }
+
+    /// A texture's four channels at `t` (0..1 tile coordinates).
+    pub(in super::super) fn texel(p: &VolumeParams, t: [f32; 3]) -> [f32; 4] {
+        let mut v = [0.0; 4];
+        for c in 1..4 {
+            v[c] = channel(p, c, t);
+        }
+        v[0] = if p.kind[0] == KIND_PERLIN_WORLEY {
+            let perlin = perlin_fbm(t, p.cells[0] as i32, p.seed[0], p.weights[3]);
+            remap(perlin, (v[1] - 1.0) * p.f[0], 1.0)
+        } else {
+            channel(p, 0, t)
+        };
+        v
+    }
+
+    /// Bake `size`³ RGBA8 texels of `p` (texel centres), z-slices split
+    /// over the available threads.
+    pub(in super::super) fn bake(size: u32, p: &VolumeParams) -> Vec<u8> {
+        let n = size as usize;
+        let slice = n * n * 4;
+        let mut out = vec![0u8; slice * n];
+        let threads = std::thread::available_parallelism().map_or(1, |p| p.get()).min(n);
+        let per = n.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (chunk_index, chunk) in out.chunks_mut(slice * per).enumerate() {
+                scope.spawn(move || {
+                    for (zi, z_slice) in chunk.chunks_mut(slice).enumerate() {
+                        let z = chunk_index * per + zi;
+                        for y in 0..n {
+                            for x in 0..n {
+                                let t = [
+                                    (x as f32 + 0.5) / n as f32,
+                                    (y as f32 + 0.5) / n as f32,
+                                    (z as f32 + 0.5) / n as f32,
+                                ];
+                                let v = texel(p, t);
+                                let o = (y * n + x) * 4;
+                                for c in 0..4 {
+                                    z_slice[o + c] = (v[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                }
                             }
                         }
                     }
-                }
-            });
-        }
-    });
-    out
-}
+                });
+            }
+        });
+        out
+    }
 
-/// One mip level down: each texel the mean of a 2x2x2 block. `size` is
-/// even (a power of two), so the blocks tile the volume exactly and the
-/// result still tiles.
-pub(super) fn downsample_3d(data: &[u8], size: u32) -> Vec<u8> {
-    let n = size as usize;
-    let h = (n / 2).max(1);
-    let mut out = vec![0u8; h * h * h * 4];
-    for z in 0..h {
-        for y in 0..h {
-            for x in 0..h {
-                let mut sum = [0u32; 4];
-                for k in 0..8 {
-                    let (sx, sy, sz) = (2 * x + (k & 1), 2 * y + ((k >> 1) & 1), 2 * z + (k >> 2));
-                    let i = ((sz.min(n - 1) * n + sy.min(n - 1)) * n + sx.min(n - 1)) * 4;
-                    for c in 0..4 {
-                        sum[c] += data[i + c] as u32;
+    /// One mip level down: each texel the mean of a 2x2x2 block. `size` is
+    /// even (a power of two), so the blocks tile the volume exactly and the
+    /// result still tiles.
+    pub(in super::super) fn downsample_3d(data: &[u8], size: u32) -> Vec<u8> {
+        let n = size as usize;
+        let h = (n / 2).max(1);
+        let mut out = vec![0u8; h * h * h * 4];
+        for z in 0..h {
+            for y in 0..h {
+                for x in 0..h {
+                    let mut sum = [0u32; 4];
+                    for k in 0..8 {
+                        let (sx, sy, sz) = (2 * x + (k & 1), 2 * y + ((k >> 1) & 1), 2 * z + (k >> 2));
+                        let i = ((sz.min(n - 1) * n + sy.min(n - 1)) * n + sx.min(n - 1)) * 4;
+                        for c in 0..4 {
+                            sum[c] += data[i + c] as u32;
+                        }
                     }
-                }
-                let o = ((z * h + y) * h + x) * 4;
-                for c in 0..4 {
-                    out[o + c] = ((sum[c] + 4) / 8) as u8;
+                    let o = ((z * h + y) * h + x) * 4;
+                    for c in 0..4 {
+                        out[o + c] = ((sum[c] + 4) / 8) as u8;
+                    }
                 }
             }
         }
+        out
     }
-    out
-}
 
-/// `level0` and every level below it, down to 1x1x1.
-pub(super) fn mip_chain(level0: Vec<u8>, size: u32) -> Vec<Vec<u8>> {
-    let mut levels = vec![level0];
-    let mut s = size;
-    while s > 1 {
-        let next = downsample_3d(levels.last().expect("level 0 is there"), s);
-        levels.push(next);
-        s /= 2;
+    /// `level0` and every level below it, down to 1x1x1.
+    pub(in super::super) fn mip_chain(level0: Vec<u8>, size: u32) -> Vec<Vec<u8>> {
+        let mut levels = vec![level0];
+        let mut s = size;
+        while s > 1 {
+            let next = downsample_3d(levels.last().expect("level 0 is there"), s);
+            levels.push(next);
+            s /= 2;
+        }
+        levels
     }
-    levels
 }
 
 /// A `size`² tile of blue noise, one byte a pixel, that wraps on both axes:
@@ -335,17 +505,18 @@ pub(super) fn blue_noise(size: u32) -> Vec<u8> {
     rank.iter().map(|&r| (r * 256 / count) as u8).collect()
 }
 
-/// The baked noise, kept alive for the procedural sky's bind group.
+/// The noise textures, kept alive for the procedural sky's bind group, and
+/// the generator that fills them.
 pub(super) struct CloudNoise {
-    _shape: wgpu::Texture,
-    _detail: wgpu::Texture,
-    _warp: wgpu::Texture,
+    /// Shape, detail, warp (VOLUME_SIZES order); written by `gen`.
+    pub(super) volumes: [wgpu::Texture; 3],
     _blue_noise: wgpu::Texture,
     pub(super) shape_view: wgpu::TextureView,
     pub(super) detail_view: wgpu::TextureView,
     pub(super) warp_view: wgpu::TextureView,
     pub(super) blue_noise_view: wgpu::TextureView,
     pub(super) sampler: wgpu::Sampler,
+    pub(super) gen: super::cloud_noise_gen::CloudNoiseGen,
 }
 
 /// A `size`² R8 texture, one level: the shader reads it texel for texel.
@@ -375,48 +546,42 @@ fn upload_2d(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, size: u32,
     texture
 }
 
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, size: u32, level0: Vec<u8>) -> wgpu::Texture {
-    let levels = mip_chain(level0, size);
-    let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: size };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+/// Mip levels of a `size`³ volume, down to 1x1x1.
+pub(super) fn mip_levels(size: u32) -> u32 {
+    size.trailing_zeros() + 1
+}
+
+/// An empty `size`³ RGBA8 volume with its mip chain, for the generator to fill.
+fn volume(device: &wgpu::Device, label: &str, size: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: extent,
-        mip_level_count: levels.len() as u32,
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: size },
+        mip_level_count: mip_levels(size),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D3,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
-    for (level, data) in levels.iter().enumerate() {
-        let s = (size >> level).max(1);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: level as u32,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(s * 4),
-                rows_per_image: Some(s),
-            },
-            wgpu::Extent3d { width: s, height: s, depth_or_array_layers: s },
-        );
-    }
-    texture
+    })
 }
 
 impl CloudNoise {
+    /// The textures, filled with the default noise by a GPU pass submitted
+    /// here (nothing waits on it: the first frame's queue runs after it).
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let shape = upload(device, queue, "cloud_shape_noise", SHAPE_SIZE, bake(SHAPE_SIZE, shape_texel));
-        let detail = upload(device, queue, "cloud_detail_noise", DETAIL_SIZE, bake(DETAIL_SIZE, detail_texel));
-        let warp = upload(device, queue, "cloud_warp_noise", WARP_SIZE, bake(WARP_SIZE, warp_texel));
-        let shape_view = shape.create_view(&wgpu::TextureViewDescriptor::default());
-        let warp_view = warp.create_view(&wgpu::TextureViewDescriptor::default());
-        let detail_view = detail.create_view(&wgpu::TextureViewDescriptor::default());
+        let volumes = [
+            volume(device, "cloud_shape_noise", SHAPE_SIZE),
+            volume(device, "cloud_detail_noise", DETAIL_SIZE),
+            volume(device, "cloud_warp_noise", WARP_SIZE),
+        ];
+        let mut gen = super::cloud_noise_gen::CloudNoiseGen::new(device);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("cloud_noise_startup"),
+        });
+        gen.build(queue, &mut encoder, &volumes, None, None);
+        queue.submit(Some(encoder.finish()));
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let (shape_view, detail_view, warp_view) = (view(&volumes[0]), view(&volumes[1]), view(&volumes[2]));
         let blue_noise =
             upload_2d(device, queue, "cloud_blue_noise", BLUE_NOISE_SIZE, &blue_noise(BLUE_NOISE_SIZE));
         let blue_noise_view = blue_noise.create_view(&wgpu::TextureViewDescriptor::default());
@@ -431,15 +596,14 @@ impl CloudNoise {
             ..Default::default()
         });
         Self {
-            _shape: shape,
-            _detail: detail,
-            _warp: warp,
+            volumes,
             _blue_noise: blue_noise,
             shape_view,
             detail_view,
             warp_view,
             blue_noise_view,
             sampler,
+            gen,
         }
     }
 }
@@ -447,6 +611,65 @@ impl CloudNoise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::oracle::{downsample_3d, mip_chain};
+
+    // The oracle at the default settings: what the GPU must reproduce.
+    fn shape_texel(t: [f32; 3]) -> [f32; 4] {
+        oracle::texel(&VolumeNoise::default().params(0), t)
+    }
+    fn detail_texel(t: [f32; 3]) -> [f32; 4] {
+        oracle::texel(&VolumeNoise::default().params(1), t)
+    }
+    fn warp_texel(t: [f32; 3]) -> [f32; 4] {
+        oracle::texel(&VolumeNoise::default().params(2), t)
+    }
+    fn bake(size: u32, volume: usize) -> Vec<u8> {
+        oracle::bake(size, &VolumeNoise::default().params(volume))
+    }
+
+    fn fnv(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    #[test]
+    fn default_settings_bake_the_noise_the_clouds_were_tuned_on() {
+        // FNV-1a of the CPU bake before the noise had settings (engine
+        // 7de3169's shape_texel / detail_texel / warp_texel).
+        assert_eq!(fnv(&bake(SHAPE_SIZE, 0)), 0xd381_9034_2819_b7b3, "shape");
+        assert_eq!(fnv(&bake(DETAIL_SIZE, 1)), 0x1a07_a395_80a9_a86c, "detail");
+        assert_eq!(fnv(&bake(WARP_SIZE, 2)), 0x4403_1d38_0813_3a5d, "warp");
+    }
+
+    #[test]
+    fn settings_are_checked_and_name_the_bad_value() {
+        let mut a = [0.0, 4.0, 4.0, 8.0, 16.0, 1.0, 2.0, 4.0, 8.0, 2.0, 0.625, 0.25, 0.125, 0.5];
+        assert_eq!(VolumeNoise::from_args(a), Ok(VolumeNoise::default()));
+        a[3] = 2.5;
+        assert!(VolumeNoise::from_args(a).unwrap_err().contains("shape worley B cells 2.5"));
+        a[3] = 8.0;
+        a[9] = (MAX_NOISE_CELLS + 1) as f64;
+        assert!(VolumeNoise::from_args(a).unwrap_err().contains("warp cells"));
+        a[9] = 2.0;
+        a[13] = f64::NAN;
+        assert!(VolumeNoise::from_args(a).unwrap_err().contains("perlin gain"));
+    }
+
+    #[test]
+    fn a_seed_moves_every_channel_and_zero_keeps_the_tuned_one() {
+        let base = VolumeNoise::default();
+        let moved = VolumeNoise { seed: 7, ..VolumeNoise::default() };
+        for v in 0..3 {
+            let (a, b) = (base.params(v), moved.params(v));
+            for c in 0..4 {
+                if a.kind[c] != KIND_ONE {
+                    assert_ne!(a.seed[c], b.seed[c], "volume {v} channel {c}");
+                }
+            }
+        }
+        let t = [0.3, 0.6, 0.2];
+        assert_ne!(oracle::texel(&base.params(0), t), oracle::texel(&moved.params(0), t));
+    }
 
     #[test]
     fn blue_noise_is_deterministic_and_uses_every_value_equally() {
@@ -525,9 +748,9 @@ mod tests {
 
     #[test]
     fn baked_noise_spans_the_range_and_is_deterministic() {
-        let a = bake(DETAIL_SIZE, detail_texel);
+        let a = bake(DETAIL_SIZE, 1);
         assert_eq!(a.len(), (DETAIL_SIZE * DETAIL_SIZE * DETAIL_SIZE * 4) as usize);
-        assert_eq!(a, bake(DETAIL_SIZE, detail_texel));
+        assert_eq!(a, bake(DETAIL_SIZE, 1));
         let r: Vec<u8> = a.chunks(4).map(|t| t[0]).collect();
         let (lo, hi) = (*r.iter().min().unwrap(), *r.iter().max().unwrap());
         // Not flat: the erosion needs real contrast.
@@ -581,7 +804,7 @@ mod tests {
 
     #[test]
     fn mip_chain_halves_down_to_one_texel() {
-        let levels = mip_chain(bake(DETAIL_SIZE, detail_texel), DETAIL_SIZE);
+        let levels = mip_chain(bake(DETAIL_SIZE, 1), DETAIL_SIZE);
         assert_eq!(levels.len(), DETAIL_SIZE.trailing_zeros() as usize + 1);
         for (l, data) in levels.iter().enumerate() {
             let s = (DETAIL_SIZE >> l) as usize;
@@ -591,7 +814,7 @@ mod tests {
 
     #[test]
     fn each_level_keeps_its_parents_mean() {
-        let levels = mip_chain(bake(DETAIL_SIZE, detail_texel), DETAIL_SIZE);
+        let levels = mip_chain(bake(DETAIL_SIZE, 1), DETAIL_SIZE);
         let mean = |d: &[u8], c: usize| d.chunks(4).map(|t| t[c] as f64).sum::<f64>() / (d.len() / 4) as f64;
         for l in 1..levels.len() {
             for c in 0..3 {
@@ -642,7 +865,7 @@ mod tests {
         // minus this channel (R, Perlin-Worley: high inside a billow). How
         // much of a cloud survives depends on its spread: tuned against a
         // mean near 0.67, as in the game's baked cloud_shape.
-        let data = bake(SHAPE_SIZE, shape_texel);
+        let data = bake(SHAPE_SIZE, 0);
         let n = (data.len() / 4) as f64;
         let mean = data.chunks(4).map(|t| t[0] as f64 / 255.0).sum::<f64>() / n;
         assert!((0.6..0.75).contains(&mean), "shape R mean {mean}");
@@ -653,7 +876,7 @@ mod tests {
         // The shader moves a cloud's edge by (erode - VC_ERODE_MEAN), so the
         // clouds keep their size on average; the mean of its detail mix
         // (and of 1 - mix, used higher up) must sit close to that constant.
-        let data = bake(DETAIL_SIZE, detail_texel);
+        let data = bake(DETAIL_SIZE, 1);
         let n = (data.len() / 4) as f64;
         let mean = data
             .chunks(4)

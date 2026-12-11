@@ -1091,6 +1091,105 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_cloud_volume_noise  [source: art-direction]
+        // The clouds' 3D noise settings (a dev panel): seed, shape Perlin
+        // cells, shape Worley G/B/A cells, shape Perlin/Worley blend,
+        // detail R/G/B cells, warp cells, Worley octave weights 1/2/3,
+        // Perlin octave gain (renderer/cloud_noise.rs VolumeNoise). The
+        // textures a change touches are made again on the GPU over the next
+        // frames. 0, logged, when a value is out of range: nothing changes.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_volume_noise(
+            seed: f64,
+            shape_perlin_cells: f64,
+            shape_worley_g: f64,
+            shape_worley_b: f64,
+            shape_worley_a: f64,
+            shape_blend: f64,
+            detail_r: f64,
+            detail_g: f64,
+            detail_b: f64,
+            warp_cells: f64,
+            worley_w1: f64,
+            worley_w2: f64,
+            worley_w3: f64,
+            perlin_gain: f64,
+        ) -> f64 {
+            $crate::ffi::guard("bloom_set_cloud_volume_noise", move || {
+                let args = [
+                    seed,
+                    shape_perlin_cells,
+                    shape_worley_g,
+                    shape_worley_b,
+                    shape_worley_a,
+                    shape_blend,
+                    detail_r,
+                    detail_g,
+                    detail_b,
+                    warp_cells,
+                    worley_w1,
+                    worley_w2,
+                    worley_w3,
+                    perlin_gain,
+                ];
+                match engine().renderer.set_cloud_volume_noise(args) {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: set_cloud_volume_noise: {}", error);
+                        0.0
+                    }
+                }
+            })
+        }
+
+        // bloom_bake_cloud_noise  [source: art-direction]
+        // Write the clouds' 3D noise as drawn (level 0, RGBA8) into a
+        // folder: cloud_noise_shape.raw, _detail.raw, _warp.raw (waits
+        // for the GPU). 0, logged, when a file can't be written.
+        #[no_mangle]
+        pub extern "C" fn bloom_bake_cloud_noise(dir_ptr: *const u8) -> f64 {
+            $crate::ffi::guard("bloom_bake_cloud_noise", move || {
+                let dir = $crate::string_header::str_from_header(dir_ptr);
+                let resolved: &str = &bloom_resolve_asset_path(dir);
+                match engine().renderer.bake_cloud_noise(resolved) {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: bake_cloud_noise '{}': {}", resolved, error);
+                        0.0
+                    }
+                }
+            })
+        }
+
+        // bloom_draw_cloud_noise_slice  [source: art-direction]
+        // Draw a z-slice of a cloud noise texture into a 2D rect (a dev
+        // panel's preview): source 0 shape, 1 detail, 2 warp; channel 0
+        // RGB, 1..4 R/G/B/A as grey; slice 0..1 through the volume. 0,
+        // logged, when an argument is out of range.
+        #[no_mangle]
+        pub extern "C" fn bloom_draw_cloud_noise_slice(
+            source: f64,
+            channel: f64,
+            slice: f64,
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+        ) -> f64 {
+            $crate::ffi::guard("bloom_draw_cloud_noise_slice", move || {
+                match engine()
+                    .renderer
+                    .draw_cloud_noise_slice(source, channel, slice, x, y, w, h)
+                {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: draw_cloud_noise_slice: {}", error);
+                        0.0
+                    }
+                }
+            })
+        }
+
         // bloom_reset_cloud_history  [source: art-direction]
         // Start the volumetric clouds' history afresh next frame, so a
         // change to them shows at once instead of blending in.

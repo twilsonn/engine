@@ -67,6 +67,7 @@ mod cloud_map_gen;
 mod cloud_map_rng;
 mod cloud_maps;
 mod cloud_noise;
+mod cloud_noise_gen;
 mod cloud_preview;
 mod volumetric_clouds;
 use card_capture_pass::CardCaptureDraw;

@@ -459,6 +459,29 @@ pub fn bloom_draw_cloud_texture(source: f64, channel: f64, x: f64, y: f64, w: f6
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn bloom_set_cloud_volume_noise(
+    seed: f64, shape_perlin_cells: f64, shape_worley_g: f64, shape_worley_b: f64, shape_worley_a: f64,
+    shape_blend: f64, detail_r: f64, detail_g: f64, detail_b: f64, warp_cells: f64,
+    worley_w1: f64, worley_w2: f64, worley_w3: f64, perlin_gain: f64,
+) -> f64 {
+    let args = [seed, shape_perlin_cells, shape_worley_g, shape_worley_b, shape_worley_a, shape_blend, detail_r, detail_g, detail_b, warp_cells, worley_w1, worley_w2, worley_w3, perlin_gain];
+    if engine().renderer.set_cloud_volume_noise(args).is_ok() { 1.0 } else { 0.0 }
+}
+
+#[wasm_bindgen]
+pub fn bloom_bake_cloud_noise(_dir: f64) -> f64 {
+    // Writes files: wasm has no fs.
+    0.0
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn bloom_draw_cloud_noise_slice(source: f64, channel: f64, slice: f64, x: f64, y: f64, w: f64, h: f64) -> f64 {
+    if engine().renderer.draw_cloud_noise_slice(source, channel, slice, x, y, w, h).is_ok() { 1.0 } else { 0.0 }
+}
+
+#[wasm_bindgen]
 pub fn bloom_reset_cloud_history() -> f64 {
     engine().renderer.reset_cloud_history();
     1.0

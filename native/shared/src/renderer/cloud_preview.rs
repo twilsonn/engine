@@ -1,6 +1,7 @@
-//! In-game previews of the cloud maps the sky reads (`draw_cloud_texture`):
-//! a dev panel shows the coverage, displacement, height LUT and weather
-//! strip as they change. Each preview is drawn into a texture of its screen
+//! In-game previews of the cloud maps the sky reads (`draw_cloud_texture`)
+//! and of a z-slice of its 3D noise (`draw_cloud_noise_slice`): a dev panel
+//! shows the coverage, displacement, height LUT, weather strip and the
+//! shape, detail and warp noise as they change. Each preview is drawn into a texture of its screen
 //! size with a small render pass (channel picked, data shown as is), and
 //! that texture is drawn as an ordinary 2D quad, so it layers with the rest
 //! of the 2D batch (panel behind it, labels over it).
@@ -21,6 +22,10 @@ pub(super) enum PreviewSource {
     HeightLut = 2,
     /// The weather's mixed column the clouds read, the base at the bottom.
     WeatherStrip = 3,
+    /// A z-slice of the 3D noise (`draw_cloud_noise_slice`).
+    Shape = 4,
+    Detail = 5,
+    Warp = 6,
 }
 
 impl PreviewSource {
@@ -38,6 +43,26 @@ impl PreviewSource {
     fn is_profile(self) -> bool {
         matches!(self, Self::HeightLut | Self::WeatherStrip)
     }
+
+    /// `draw_cloud_noise_slice`'s sources: 0 shape, 1 detail, 2 warp.
+    pub(super) fn volume_from_code(v: f64) -> Option<Self> {
+        match v {
+            v if v == 0.0 => Some(Self::Shape),
+            v if v == 1.0 => Some(Self::Detail),
+            v if v == 2.0 => Some(Self::Warp),
+            _ => None,
+        }
+    }
+
+    /// Index into `CloudNoise::volumes`, for the 3D sources.
+    fn volume(self) -> Option<usize> {
+        match self {
+            Self::Shape => Some(0),
+            Self::Detail => Some(1),
+            Self::Warp => Some(2),
+            _ => None,
+        }
+    }
 }
 
 /// Channel codes: 0 = RGB as stored, 1..4 = R, G, B, A alone as grey.
@@ -46,8 +71,18 @@ pub(super) const MAX_CHANNEL: u32 = 4;
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct PreviewUniform {
-    /// x: 1 = nearest texel and base at the bottom (LUT, strip); y: channel.
+    /// x: 1 = nearest texel and base at the bottom (LUT, strip); y: channel;
+    /// z: the 3D noise's z-slice (texel index).
     mode: [u32; 4],
+}
+
+/// The texel slice at `slice` (0 the first, 1 the last) of a `depth`-deep
+/// volume. Why not, when `slice` is outside 0..1.
+pub(super) fn slice_index(slice: f64, depth: u32) -> Option<u32> {
+    if !(slice >= 0.0 && slice <= 1.0) {
+        return None;
+    }
+    Some(((slice * depth as f64) as u32).min(depth - 1))
 }
 
 struct Slot {
@@ -64,6 +99,9 @@ struct Slot {
 pub(super) struct CloudPreviews {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    /// The same over a 3D texture's slice (`PREVIEW_VOLUME_WGSL`).
+    volume_pipeline: wgpu::RenderPipeline,
+    volume_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     slots: Vec<Slot>,
     /// Slots drawn this frame, rendered before the 2D pass.
@@ -120,6 +158,87 @@ fn fs(v: V) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// A 3D noise texture's slice, texel for texel (level 0), the channel picked.
+const PREVIEW_VOLUME_WGSL: &str = r#"
+struct U { mode: vec4<u32> }
+@group(0) @binding(0) var src: texture_3d<f32>;
+@group(0) @binding(2) var<uniform> u: U;
+
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> V {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: V;
+    o.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.uv = uv;
+    return o;
+}
+
+fn to_linear(c: f32) -> f32 {
+    return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+
+@fragment
+fn fs(v: V) -> @location(0) vec4<f32> {
+    let dims = textureDimensions(src, 0);
+    let t = min(vec2<u32>(v.uv * vec2<f32>(dims.xy)), dims.xy - 1u);
+    let c = textureLoad(src, vec3<u32>(t, min(u.mode.z, dims.z - 1u)), 0);
+    var rgb = c.rgb;
+    switch u.mode.y {
+        case 1u: { rgb = vec3<f32>(c.r); }
+        case 2u: { rgb = vec3<f32>(c.g); }
+        case 3u: { rgb = vec3<f32>(c.b); }
+        case 4u: { rgb = vec3<f32>(c.a); }
+        default: {}
+    }
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(to_linear(rgb.r), to_linear(rgb.g), to_linear(rgb.b), 1.0);
+}
+"#;
+
+fn preview_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    source: &str,
+) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TARGET_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 impl CloudPreviews {
     fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -153,40 +272,34 @@ impl CloudPreviews {
                 },
             ],
         });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cloud_preview"),
-            source: wgpu::ShaderSource::Wgsl(PREVIEW_WGSL.into()),
+        let pipeline = preview_pipeline(device, "cloud_preview", &layout, PREVIEW_WGSL);
+        let volume_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cloud_preview_volume_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cloud_preview_layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cloud_preview"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: TARGET_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let volume_pipeline =
+            preview_pipeline(device, "cloud_preview_volume", &volume_layout, PREVIEW_VOLUME_WGSL);
         // The maps tile, so the wide ones wrap; trilinear across their mips.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cloud_preview"),
@@ -200,6 +313,8 @@ impl CloudPreviews {
         Self {
             pipeline,
             layout,
+            volume_pipeline,
+            volume_layout,
             sampler,
             slots: Vec::new(),
             pending: Vec::new(),
@@ -234,7 +349,11 @@ impl CloudPreviews {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(if slot.source.volume().is_some() {
+                &self.volume_pipeline
+            } else {
+                &self.pipeline
+            });
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -297,6 +416,9 @@ impl Renderer {
                 live.map_or(self.cloud_maps.preview_view(DISPLACEMENT), |l| l[2])
             }
             PreviewSource::WeatherStrip => self.cloud_maps.strip_view(),
+            PreviewSource::Shape | PreviewSource::Detail | PreviewSource::Warp => {
+                unreachable!("from_code makes the 2D sources only")
+            }
         };
         let previews = self.cloud_previews.as_mut().expect("made above");
         let s = &previews.slots[slot];
@@ -334,6 +456,72 @@ impl Renderer {
             1.0,
             [1.0; 4],
             texture_idx,
+        );
+        Ok(())
+    }
+
+    /// Draw z-slice `slice` (0 the first, 1 the last; the nearest texel
+    /// slice) of one of the clouds' 3D noise textures into the screen rect,
+    /// texel for texel at level 0, as part of the 2D batch: `source` 0
+    /// shape (128³), 1 detail, 2 warp (64³); `channel` as
+    /// `draw_cloud_texture`. Always the current noise. Why not, when an
+    /// argument is out of range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cloud_noise_slice(
+        &mut self,
+        source: f64,
+        channel: f64,
+        slice: f64,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) -> Result<(), String> {
+        let source = PreviewSource::volume_from_code(source)
+            .ok_or_else(|| format!("source {source}: expected 0 (shape), 1 (detail) or 2 (warp)"))?;
+        if !(channel >= 0.0 && channel <= MAX_CHANNEL as f64 && channel.fract() == 0.0) {
+            return Err(format!("channel {channel}: expected 0 (RGB) to 4 (A)"));
+        }
+        let volume = source.volume().expect("a 3D source");
+        let depth = super::cloud_noise::VOLUME_SIZES[volume];
+        let z = slice_index(slice, depth).ok_or_else(|| format!("slice {slice}: expected 0 to 1"))?;
+        let channel = channel as u32;
+        let size =
+            preview_size(w, h).ok_or_else(|| format!("size {w} x {h}: expected at least 1 x 1"))?;
+        if self.cloud_previews.is_none() {
+            self.cloud_previews = Some(CloudPreviews::new(&self.device));
+        }
+        let slot = self.preview_slot(source, channel, size);
+        let view = [
+            &self.cloud_noise.shape_view,
+            &self.cloud_noise.detail_view,
+            &self.cloud_noise.warp_view,
+        ][volume];
+        let previews = self.cloud_previews.as_mut().expect("made above");
+        let s = &previews.slots[slot];
+        let uniform = PreviewUniform { mode: [0, channel, z, 0] };
+        self.queue.write_buffer(&s.uniform, 0, bytemuck::bytes_of(&uniform));
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cloud_preview_volume_bg"),
+            layout: &previews.volume_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: s.uniform.as_entire_binding(),
+                },
+            ],
+        });
+        previews.slots[slot].bind_group = Some(bind_group);
+        if !previews.pending.contains(&slot) {
+            previews.pending.push(slot);
+        }
+        let texture_idx = previews.slots[slot].texture_idx;
+        self.draw_textured_quad(
+            x as f32, y as f32, w as f32, h as f32, 0.0, 0.0, 1.0, 1.0, [1.0; 4], texture_idx,
         );
         Ok(())
     }
@@ -424,7 +612,8 @@ impl Renderer {
             &wgpu::util::BufferInitDescriptor {
                 label: Some("cloud_preview_mode"),
                 contents: bytemuck::bytes_of(&uniform),
-                usage: wgpu::BufferUsages::UNIFORM,
+                // A noise slice rewrites its slice each draw.
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             },
         );
         let slot = Slot {
@@ -470,14 +659,29 @@ mod tests {
     }
 
     #[test]
-    fn the_shader_parses() {
-        let module = naga::front::wgsl::parse_str(PREVIEW_WGSL)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(PREVIEW_WGSL)));
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("{e:?}"));
+    fn the_shaders_parse() {
+        for src in [PREVIEW_WGSL, PREVIEW_VOLUME_WGSL] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        }
+    }
+
+    #[test]
+    fn noise_slices_pick_the_nearest_texel_slice() {
+        assert_eq!(PreviewSource::volume_from_code(0.0), Some(PreviewSource::Shape));
+        assert_eq!(PreviewSource::volume_from_code(2.0), Some(PreviewSource::Warp));
+        assert_eq!(PreviewSource::volume_from_code(3.0), None);
+        assert_eq!(slice_index(0.0, 128), Some(0));
+        assert_eq!(slice_index(0.5, 128), Some(64));
+        assert_eq!(slice_index(1.0, 64), Some(63));
+        assert_eq!(slice_index(0.999, 64), Some(63));
+        assert_eq!(slice_index(1.01, 64), None);
+        assert_eq!(slice_index(f64::NAN, 64), None);
     }
 }

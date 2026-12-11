@@ -144,6 +144,15 @@ declare function bloom_set_cloud_height_profile(
 ): number;
 declare function bloom_bake_cloud_maps(dir: number): number;
 declare function bloom_draw_cloud_texture(source: number, channel: number, x: number, y: number, w: number, h: number): number;
+declare function bloom_set_cloud_volume_noise(
+  seed: number, shapePerlinCells: number, shapeWorleyG: number, shapeWorleyB: number, shapeWorleyA: number,
+  shapeBlend: number, detailR: number, detailG: number, detailB: number, warpCells: number,
+  worleyWeight1: number, worleyWeight2: number, worleyWeight3: number, perlinGain: number,
+): number;
+declare function bloom_bake_cloud_noise(dir: number): number;
+declare function bloom_draw_cloud_noise_slice(
+  source: number, channel: number, slice: number, x: number, y: number, w: number, h: number,
+): number;
 declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
 declare function bloom_set_auto_exposure_range(min: number, max: number): number;
 declare function bloom_set_ssao_enabled(on: number): number;
@@ -1345,6 +1354,54 @@ export function bakeCloudMaps(dir: string): boolean {
  */
 export function drawCloudTexture(source: number, channel: number, x: number, y: number, w: number, h: number): boolean {
   return bloom_draw_cloud_texture(source, channel, x, y, w, h) !== 0;
+}
+
+/**
+ * Remake the clouds' 3D noise from settings (a dev panel); Bloom makes it on
+ * the GPU, and the defaults are the noise it makes at startup:
+ * `seed` (0 the tuned noise; shifts every channel), the shape texture's
+ * Perlin cells per tile (`shapePerlinCells`, its R) and Worley cells of its
+ * G, B, A (`shapeWorleyG/B/A`; G also carves R), how much G carves R
+ * (`shapeBlend`, 0 pure Perlin, 1 the tuned mix), the detail texture's
+ * Worley cells of R, G, B (`detailR/G/B`), the warp texture's Perlin cells
+ * (`warpCells`), each Worley fractal's octave weights (1x, 2x and 4x the
+ * cells: `worleyWeight1/2/3`) and each Perlin fractal's amplitude from one
+ * octave to the next (`perlinGain`). Cells are whole, 1 to 32. Only the
+ * textures a change touches are made again, over the next frames (a
+ * frame's share of the work is capped); each is swapped in whole. False
+ * (logged) when a value is out of range.
+ */
+export function setCloudVolumeNoise(
+  seed: number, shapePerlinCells: number, shapeWorleyG: number, shapeWorleyB: number, shapeWorleyA: number,
+  shapeBlend: number, detailR: number, detailG: number, detailB: number, warpCells: number,
+  worleyWeight1: number, worleyWeight2: number, worleyWeight3: number, perlinGain: number,
+): boolean {
+  return bloom_set_cloud_volume_noise(seed, shapePerlinCells, shapeWorleyG, shapeWorleyB, shapeWorleyA, shapeBlend,
+    detailR, detailG, detailB, warpCells, worleyWeight1, worleyWeight2, worleyWeight3, perlinGain) !== 0;
+}
+
+/**
+ * Write the clouds' 3D noise as drawn into `dir`, which must exist:
+ * cloud_noise_shape.raw (128³), cloud_noise_detail.raw and cloud_noise_warp.raw (64³), RGBA8,
+ * level 0, x fastest then y then z. The .json beside them is the caller's
+ * to write. Waits for the GPU. False (logged) when a file can't be written.
+ */
+export function bakeCloudNoise(dir: string): boolean {
+  return bloom_bake_cloud_noise(dir as any) !== 0;
+}
+
+/**
+ * Draw a z-slice of one of the clouds' 3D noise textures into a 2D rect, as
+ * part of the 2D batch (a dev panel's preview; it follows the noise):
+ * `source` 0 shape (128³), 1 detail, 2 warp (64³); `channel` as
+ * drawCloudTexture; `slice` 0 (the first) to 1 (the last), the nearest
+ * texel slice, shown texel for texel. False (logged) when an argument is
+ * out of range.
+ */
+export function drawCloudNoiseSlice(
+  source: number, channel: number, slice: number, x: number, y: number, w: number, h: number,
+): boolean {
+  return bloom_draw_cloud_noise_slice(source, channel, slice, x, y, w, h) !== 0;
 }
 
 /**
