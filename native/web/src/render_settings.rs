@@ -422,6 +422,10 @@ pub fn bloom_set_cloud_tuning(sigma: f64, erode: f64, erosion_gain: f64, shape_f
     1.0
 }
 
+// The live cloud map and noise calls below return 0 when the renderer
+// refuses an argument, without logging (the native FFI logs why), and the
+// bakes always return 0: wasm has no file system.
+
 #[wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn bloom_set_cloud_coverage_noise(

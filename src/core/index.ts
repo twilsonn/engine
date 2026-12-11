@@ -1295,7 +1295,7 @@ export function resetCloudHistory(): boolean {
  * map setting starts the live maps: from then on they are rebuilt whenever
  * a setting changes and drawn instead of the loaded ones. Cells are whole;
  * a Perlin fractal may reach 128 cells per tile, a Worley one 64 (x4 over
- * its three octaves). False (logged) when a value is out of range.
+ * its three octaves). False when a value is out of range (native builds log why).
  */
 export function setCloudCoverageNoise(
   seed: number, layer1Cells: number, layer1Octaves: number, edgeCells: number, layer2Cells: number,
@@ -1309,7 +1309,8 @@ export function setCloudCoverageNoise(
 /**
  * Rebuild the displacement map live: Perlin `cells` per tile over `octaves`,
  * offsets scaled by `strength` (1 = the bake's full range). See
- * setCloudCoverageNoise. False (logged) when a value is out of range.
+ * setCloudCoverageNoise. False when a value is out of range (native builds
+ * log why).
  */
 export function setCloudDisplacementNoise(cells: number, octaves: number, strength: number): boolean {
   return bloom_set_cloud_displacement_noise(cells, octaves, strength) !== 0;
@@ -1320,8 +1321,8 @@ export function setCloudDisplacementNoise(cells: number, octaves: number, streng
  * altocumulus, 2 stratus): each cloud layer's band over the cloud band's
  * height (0 base, 1 top) as `amount` x smoothstep(bottom, full) x (1 -
  * smoothstep(fade, top)), and the erosion softness `softBase` + `softGain`
- * x smoothstep(softFrom, softTo). See setCloudCoverageNoise. False (logged)
- * when a value is not finite or the column is not 0 to 2.
+ * x smoothstep(softFrom, softTo). See setCloudCoverageNoise. False when a
+ * value is not finite or the column is not 0 to 2 (native builds log why).
  */
 export function setCloudHeightProfile(
   column: number, amount1: number, bottom1: number, full1: number, fade1: number, top1: number,
@@ -1337,7 +1338,8 @@ export function setCloudHeightProfile(
  * no map setting was made) into `dir`, which must exist:
  * cloud_coverage.raw, cloud_height_lut.raw and cloud_displacement.raw, in
  * the offline bake's formats. The .json beside each is the caller's to
- * write. Waits for the GPU. False (logged) when a file can't be written.
+ * write. Waits for the GPU. False when a file can't be written (native
+ * builds log why), and always on the web, which has no file system.
  */
 export function bakeCloudMaps(dir: string): boolean {
   return bloom_bake_cloud_maps(dir as any) !== 0;
@@ -1349,8 +1351,8 @@ export function bakeCloudMaps(dir: string): boolean {
  * coverage, 1 displacement, 2 height LUT (a column per weather type, cloud
  * base at the bottom), 3 the weather's mixed strip the clouds read;
  * `channel` 0 RGB as stored, 1 to 4 R, G, B or A alone as grey. The data is
- * shown as stored (no colour curve). False (logged) when an argument is out
- * of range.
+ * shown as stored (no colour curve). False when an argument is out of range
+ * (native builds log why).
  */
 export function drawCloudTexture(source: number, channel: number, x: number, y: number, w: number, h: number): boolean {
   return bloom_draw_cloud_texture(source, channel, x, y, w, h) !== 0;
@@ -1368,8 +1370,9 @@ export function drawCloudTexture(source: number, channel: number, x: number, y: 
  * cells: `worleyWeight1/2/3`) and each Perlin fractal's amplitude from one
  * octave to the next (`perlinGain`). Cells are whole, 1 to 32. Only the
  * textures a change touches are made again, over the next frames (a
- * frame's share of the work is capped); each is swapped in whole. False
- * (logged) when a value is out of range.
+ * frame's share of the work is capped); each is swapped in whole. Settings
+ * sent before the first frame is drawn are made whole for it. False when a
+ * value is out of range (native builds log why).
  */
 export function setCloudVolumeNoise(
   seed: number, shapePerlinCells: number, shapeWorleyG: number, shapeWorleyB: number, shapeWorleyA: number,
@@ -1384,7 +1387,8 @@ export function setCloudVolumeNoise(
  * Write the clouds' 3D noise as drawn into `dir`, which must exist:
  * cloud_noise_shape.raw (128³), cloud_noise_detail.raw and cloud_noise_warp.raw (64³), RGBA8,
  * level 0, x fastest then y then z. The .json beside them is the caller's
- * to write. Waits for the GPU. False (logged) when a file can't be written.
+ * to write. Waits for the GPU. False when a file can't be written (native
+ * builds log why), and always on the web, which has no file system.
  */
 export function bakeCloudNoise(dir: string): boolean {
   return bloom_bake_cloud_noise(dir as any) !== 0;
@@ -1395,8 +1399,8 @@ export function bakeCloudNoise(dir: string): boolean {
  * part of the 2D batch (a dev panel's preview; it follows the noise):
  * `source` 0 shape (128³), 1 detail, 2 warp (64³); `channel` as
  * drawCloudTexture; `slice` 0 (the first) to 1 (the last), the nearest
- * texel slice, shown texel for texel. False (logged) when an argument is
- * out of range.
+ * texel slice, shown texel for texel. False when an argument is out of
+ * range (native builds log why).
  */
 export function drawCloudNoiseSlice(
   source: number, channel: number, slice: number, x: number, y: number, w: number, h: number,

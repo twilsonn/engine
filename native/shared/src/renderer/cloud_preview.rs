@@ -9,6 +9,7 @@
 //! Nothing is created until a game draws one; a frame that draws none
 //! records no pass.
 
+use super::cloud_map_gen::CloudMapGen;
 use super::cloud_maps::{COVERAGE, DISPLACEMENT, HEIGHT_LUT};
 use super::material_indirection::{TextureColorSpace, TextureSemantic};
 use super::Renderer;
@@ -85,6 +86,31 @@ pub(super) fn slice_index(slice: f64, depth: u32) -> Option<u32> {
     Some(((slice * depth as f64) as u32).min(depth - 1))
 }
 
+/// A slot's bind group over its source texture, kept between draws and made
+/// again only when the source view changes (the live maps are built, other
+/// maps are bound, the slot is resized).
+#[derive(Default)]
+struct SourceBinding {
+    /// The view `group` binds; held, so its id cannot be reused meanwhile.
+    view: Option<wgpu::TextureView>,
+    group: Option<wgpu::BindGroup>,
+}
+
+impl SourceBinding {
+    /// Bind `view`: `make` a group over it unless the one held already is.
+    fn bind(&mut self, view: &wgpu::TextureView, make: impl FnOnce() -> wgpu::BindGroup) {
+        if self.group.is_some() && self.view.as_ref() == Some(view) {
+            return;
+        }
+        self.group = Some(make());
+        self.view = Some(view.clone());
+    }
+
+    fn group(&self) -> Option<&wgpu::BindGroup> {
+        self.group.as_ref()
+    }
+}
+
 struct Slot {
     source: PreviewSource,
     channel: u32,
@@ -93,7 +119,7 @@ struct Slot {
     size: (u32, u32),
     view: wgpu::TextureView,
     uniform: wgpu::Buffer,
-    bind_group: Option<wgpu::BindGroup>,
+    binding: SourceBinding,
 }
 
 pub(super) struct CloudPreviews {
@@ -113,10 +139,13 @@ pub(super) struct CloudPreviews {
 /// value itself on screen, as an image viewer shows a non-colour PNG.
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-const PREVIEW_WGSL: &str = r#"
+/// What both preview shaders share: the uniform, a full-screen triangle,
+/// and the channel pick written out as the 2D pass expects it (see
+/// TARGET_FORMAT).
+macro_rules! preview_common_wgsl {
+    () => {
+        r#"
 struct U { mode: vec4<u32> }
-@group(0) @binding(0) var src: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> u: U;
 
 struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
@@ -133,6 +162,31 @@ fn vs(@builtin(vertex_index) i: u32) -> V {
 fn to_linear(c: f32) -> f32 {
     return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
 }
+
+// Channel u.mode.y of `c` (0 RGB as stored, 1..4 R, G, B, A as grey),
+// clamped, stored so the 2D pass shows the value itself.
+fn shown(c: vec4<f32>) -> vec4<f32> {
+    var rgb = c.rgb;
+    switch u.mode.y {
+        case 1u: { rgb = vec3<f32>(c.r); }
+        case 2u: { rgb = vec3<f32>(c.g); }
+        case 3u: { rgb = vec3<f32>(c.b); }
+        case 4u: { rgb = vec3<f32>(c.a); }
+        default: {}
+    }
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(to_linear(rgb.r), to_linear(rgb.g), to_linear(rgb.b), 1.0);
+}
+"#
+    };
+}
+
+/// A 2D cloud map, sampled (or texel for texel for the profile maps).
+const PREVIEW_WGSL: &str = concat!(
+    preview_common_wgsl!(),
+    r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
 
 @fragment
 fn fs(v: V) -> @location(0) vec4<f32> {
@@ -145,57 +199,25 @@ fn fs(v: V) -> @location(0) vec4<f32> {
         let t = min(vec2<u32>(uv * dims), vec2<u32>(dims) - 1u);
         c = textureLoad(src, t, 0);
     }
-    var rgb = c.rgb;
-    switch u.mode.y {
-        case 1u: { rgb = vec3<f32>(c.r); }
-        case 2u: { rgb = vec3<f32>(c.g); }
-        case 3u: { rgb = vec3<f32>(c.b); }
-        case 4u: { rgb = vec3<f32>(c.a); }
-        default: {}
-    }
-    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(to_linear(rgb.r), to_linear(rgb.g), to_linear(rgb.b), 1.0);
+    return shown(c);
 }
-"#;
+"#
+);
 
 /// A 3D noise texture's slice, texel for texel (level 0), the channel picked.
-const PREVIEW_VOLUME_WGSL: &str = r#"
-struct U { mode: vec4<u32> }
+const PREVIEW_VOLUME_WGSL: &str = concat!(
+    preview_common_wgsl!(),
+    r#"
 @group(0) @binding(0) var src: texture_3d<f32>;
-@group(0) @binding(2) var<uniform> u: U;
-
-struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
-
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> V {
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    var o: V;
-    o.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-    o.uv = uv;
-    return o;
-}
-
-fn to_linear(c: f32) -> f32 {
-    return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
-}
 
 @fragment
 fn fs(v: V) -> @location(0) vec4<f32> {
     let dims = textureDimensions(src, 0);
     let t = min(vec2<u32>(v.uv * vec2<f32>(dims.xy)), dims.xy - 1u);
-    let c = textureLoad(src, vec3<u32>(t, min(u.mode.z, dims.z - 1u)), 0);
-    var rgb = c.rgb;
-    switch u.mode.y {
-        case 1u: { rgb = vec3<f32>(c.r); }
-        case 2u: { rgb = vec3<f32>(c.g); }
-        case 3u: { rgb = vec3<f32>(c.b); }
-        case 4u: { rgb = vec3<f32>(c.a); }
-        default: {}
-    }
-    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(to_linear(rgb.r), to_linear(rgb.g), to_linear(rgb.b), 1.0);
+    return shown(textureLoad(src, vec3<u32>(t, min(u.mode.z, dims.z - 1u)), 0));
 }
-"#;
+"#
+);
 
 fn preview_pipeline(
     device: &wgpu::Device,
@@ -330,7 +352,7 @@ impl CloudPreviews {
     pub(super) fn record(&self, encoder: &mut wgpu::CommandEncoder) {
         for &i in &self.pending {
             let slot = &self.slots[i];
-            let Some(bind_group) = slot.bind_group.as_ref() else {
+            let Some(bind_group) = slot.binding.group() else {
                 continue;
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -399,12 +421,7 @@ impl Renderer {
         }
         let slot = self.preview_slot(source, channel, size);
 
-        // Fields, not `live_cloud_map_views`: the previews are borrowed below.
-        let live = self
-            .cloud_map_gen
-            .as_ref()
-            .filter(|g| g.built())
-            .map(|g| [&g.coverage_view, &g.lut_view, &g.displacement_view]);
+        let live = CloudMapGen::live(&self.cloud_map_gen).map(|g| [&g.coverage_view, &g.lut_view, &g.displacement_view]);
         let view = match source {
             PreviewSource::Coverage => {
                 live.map_or(self.cloud_maps.preview_view(COVERAGE), |l| l[0])
@@ -421,28 +438,32 @@ impl Renderer {
             }
         };
         let previews = self.cloud_previews.as_mut().expect("made above");
-        let s = &previews.slots[slot];
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cloud_preview_bg"),
-            layout: &previews.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&previews.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: s.uniform.as_entire_binding(),
-                },
-            ],
+        let device = &self.device;
+        let CloudPreviews { slots, layout, sampler, pending, .. } = previews;
+        let s = &mut slots[slot];
+        let uniform = &s.uniform;
+        s.binding.bind(view, || {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cloud_preview_bg"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            })
         });
-        previews.slots[slot].bind_group = Some(bind_group);
-        if !previews.pending.contains(&slot) {
-            previews.pending.push(slot);
+        if !pending.contains(&slot) {
+            pending.push(slot);
         }
         let texture_idx = previews.slots[slot].texture_idx;
         self.draw_textured_quad(
@@ -501,23 +522,28 @@ impl Renderer {
         let s = &previews.slots[slot];
         let uniform = PreviewUniform { mode: [0, channel, z, 0] };
         self.queue.write_buffer(&s.uniform, 0, bytemuck::bytes_of(&uniform));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cloud_preview_volume_bg"),
-            layout: &previews.volume_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: s.uniform.as_entire_binding(),
-                },
-            ],
+        let device = &self.device;
+        let CloudPreviews { slots, volume_layout, pending, .. } = previews;
+        let s = &mut slots[slot];
+        let uniform = &s.uniform;
+        s.binding.bind(view, || {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cloud_preview_volume_bg"),
+                layout: volume_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            })
         });
-        previews.slots[slot].bind_group = Some(bind_group);
-        if !previews.pending.contains(&slot) {
-            previews.pending.push(slot);
+        if !pending.contains(&slot) {
+            pending.push(slot);
         }
         let texture_idx = previews.slots[slot].texture_idx;
         self.draw_textured_quad(
@@ -623,7 +649,7 @@ impl Renderer {
             size,
             view,
             uniform: buffer,
-            bind_group: None,
+            binding: SourceBinding::default(),
         };
         let previews = self.cloud_previews.as_mut().expect("made");
         match found {
@@ -670,6 +696,50 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{e:?}"));
         }
+    }
+
+    #[test]
+    fn a_slot_makes_its_bind_group_again_only_when_its_source_view_changes() {
+        // draw_cloud_texture runs every frame the panel shows: one bind
+        // group per source texture, not one per draw.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Some(device) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()
+            .and_then(|a| pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok())
+            .map(|(d, _)| d)
+        else {
+            eprintln!("skip: no GPU adapter in this environment");
+            return;
+        };
+        let view = || {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+        let (a, b) = (view(), view());
+        let mut made = 0;
+        let mut binding = SourceBinding::default();
+        for v in [&a, &a, &a.clone(), &b, &b, &a] {
+            binding.bind(v, || {
+                made += 1;
+                device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[] })
+            });
+            assert!(binding.group().is_some());
+        }
+        assert_eq!(made, 3, "a, then b, then a again");
     }
 
     #[test]

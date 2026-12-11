@@ -9507,13 +9507,7 @@ impl Renderer {
     /// the shadows keep landing under the clouds that cast them. `density`
     /// scales how opaque it is (1 = cumulus) and `detail` how much the edges
     /// are eroded into wisps (0..1).
-    pub fn set_volumetric_clouds(
-        &mut self,
-        enabled: bool,
-        thickness: f32,
-        density: f32,
-        detail: f32,
-    ) {
+    pub fn set_volumetric_clouds(&mut self, enabled: bool, thickness: f32, density: f32, detail: f32) {
         self.volumetric_clouds = [
             if enabled { 1.0 } else { 0.0 },
             thickness.max(10.0),
@@ -9549,23 +9543,8 @@ impl Renderer {
     /// Upload a cloud map from a baked `.raw`: `format` 1 = rg16unorm
     /// (coverage), 2 = rgba8unorm (height LUT, displacement). Returns its
     /// handle, or why it was rejected. `label` names it in GPU tools.
-    pub fn load_cloud_map(
-        &mut self,
-        label: &str,
-        bytes: &[u8],
-        format: u32,
-        width: u32,
-        height: u32,
-    ) -> Result<u32, String> {
-        self.cloud_maps.load(
-            &self.device,
-            &self.queue,
-            label,
-            bytes,
-            format,
-            width,
-            height,
-        )
+    pub fn load_cloud_map(&mut self, label: &str, bytes: &[u8], format: u32, width: u32, height: u32) -> Result<u32, String> {
+        self.cloud_maps.load(&self.device, &self.queue, label, bytes, format, width, height)
     }
 
     /// Free a cloud map. One still bound stays on screen until the next
@@ -9576,19 +9555,8 @@ impl Renderer {
 
     /// Bind the cloud maps the sky reads; 0 binds the placeholder (no
     /// coverage, a LUT that removes every layer, no displacement).
-    pub fn set_cloud_maps(
-        &mut self,
-        coverage: u32,
-        height_lut: u32,
-        displacement: u32,
-    ) -> Result<(), String> {
-        self.cloud_maps.set_bound(
-            &self.device,
-            &self.queue,
-            coverage,
-            height_lut,
-            displacement,
-        )?;
+    pub fn set_cloud_maps(&mut self, coverage: u32, height_lut: u32, displacement: u32) -> Result<(), String> {
+        self.cloud_maps.set_bound(&self.device, &self.queue, coverage, height_lut, displacement)?;
         self.rebuild_procedural_sky_bind_group();
         Ok(())
     }
@@ -9597,11 +9565,7 @@ impl Renderer {
     /// ones where a game has built them (`cloud_map_gen.rs`), else the bound
     /// ones.
     pub(super) fn rebuild_procedural_sky_bind_group(&mut self) {
-        let live = self
-            .cloud_map_gen
-            .as_ref()
-            .filter(|g| g.built())
-            .map(|g| (&g.coverage_view, &g.displacement_view));
+        let live = cloud_map_gen::CloudMapGen::live(&self.cloud_map_gen).map(|g| (&g.coverage_view, &g.displacement_view));
         self.procedural_sky_bind_group = cloud_maps::procedural_sky_bind_group(
             &self.device,
             &self.procedural_sky_bgl,
@@ -9629,11 +9593,7 @@ impl Renderer {
 
     /// Metres of ground one coverage-map tile spans (RDR2: 32 km).
     pub fn set_cloud_map_scale(&mut self, tile_metres: f32) {
-        let tile = if tile_metres.is_finite() {
-            tile_metres.max(1.0)
-        } else {
-            32000.0
-        };
+        let tile = if tile_metres.is_finite() { tile_metres.max(1.0) } else { 32000.0 };
         self.cloud_map_view[1] = 1.0 / tile;
     }
 
@@ -9643,11 +9603,7 @@ impl Renderer {
     /// at the top of the screen (base at the bottom), 3 displacement on the
     /// deck plane.
     pub fn set_volumetric_cloud_debug(&mut self, mode: f32) {
-        self.cloud_map_view[0] = if mode.is_finite() {
-            mode.round().clamp(0.0, 3.0)
-        } else {
-            0.0
-        };
+        self.cloud_map_view[0] = if mode.is_finite() { mode.round().clamp(0.0, 3.0) } else { 0.0 };
     }
 
     /// RDR2's g_CloudShape: the coverage at which each cloud layer starts
@@ -9655,30 +9611,15 @@ impl Renderer {
     /// these are the thresholds where the LUT lets the whole layer through.
     /// A layer whose thresholds are both 1 or more is off. Non-finite
     /// values keep the default; `full` below `start` is raised to it.
-    pub fn set_cloud_shape(
-        &mut self,
-        layer1_start: f32,
-        layer1_full: f32,
-        layer2_start: f32,
-        layer2_full: f32,
-    ) {
-        self.cloud_shape =
-            cloud_maps::cloud_shape_uniform([layer1_start, layer1_full, layer2_start, layer2_full]);
+    pub fn set_cloud_shape(&mut self, layer1_start: f32, layer1_full: f32, layer2_start: f32, layer2_full: f32) {
+        self.cloud_shape = cloud_maps::cloud_shape_uniform([layer1_start, layer1_full, layer2_start, layer2_full]);
     }
 
     /// How far (metres) the displacement map moves the clouds' 3D noise
     /// lookup, and the metres one tile of it spans.
     pub fn set_cloud_displacement(&mut self, reach_metres: f32, tile_metres: f32) {
-        let reach = if reach_metres.is_finite() {
-            reach_metres.max(0.0)
-        } else {
-            400.0
-        };
-        let tile = if tile_metres.is_finite() {
-            tile_metres.max(1.0)
-        } else {
-            5000.0
-        };
+        let reach = if reach_metres.is_finite() { reach_metres.max(0.0) } else { 400.0 };
+        let tile = if tile_metres.is_finite() { tile_metres.max(1.0) } else { 5000.0 };
         self.cloud_displacement = [reach, 1.0 / tile];
     }
 

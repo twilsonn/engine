@@ -1138,6 +1138,14 @@ impl CloudMapGen {
         self.built
     }
 
+    /// The maps the sky draws, where that is the live ones: `gen` once a
+    /// game has built it, else None (the bound, loaded maps). The one place
+    /// that choice is made, for the sky's bind group and the previews.
+    /// Takes the field, not the renderer, so callers can borrow others.
+    pub(super) fn live(gen: &Option<CloudMapGen>) -> Option<&CloudMapGen> {
+        gen.as_ref().filter(|g| g.built())
+    }
+
     /// The LUT as `cloud_maps` keeps one.
     pub(super) fn lut_texels(&self) -> LutTexels {
         LutTexels {

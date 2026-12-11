@@ -113,6 +113,8 @@ pub(super) struct CloudNoiseGen {
     built: [Option<VolumeParams>; 3],
     /// A live rebuild in progress; its texture keeps the old noise until it is whole.
     in_flight: Option<InFlight>,
+    /// A frame has been drawn with the textures (`build_frame`): later changes are time-sliced.
+    drawn: bool,
     params: wgpu::Buffer,
     /// Written once at creation; held so it lives as long as bg1, which reads it.
     _jobs: wgpu::Buffer,
@@ -235,6 +237,7 @@ impl CloudNoiseGen {
             settings: VolumeNoise::default(),
             built: [None; 3],
             in_flight: None,
+            drawn: false,
             params,
             _jobs: jobs,
             out,
@@ -360,6 +363,21 @@ impl CloudNoiseGen {
         }
     }
 
+    /// One drawn frame's share of `build`: all of it on the first frame,
+    /// so settings a game sends during its startup (a saved look) are what
+    /// that frame draws; at most FRAME_BUDGET a frame after it.
+    pub(super) fn build_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        volumes: &[wgpu::Texture; 3],
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        let budget = if self.drawn { Some(FRAME_BUDGET) } else { None };
+        self.drawn = true;
+        self.build(queue, encoder, volumes, timestamp_writes, budget);
+    }
+
     /// Level `level` of each volume as last built, unpadded RGBA8 bytes
     /// (`size`³ x 4 at level 0: a bake's .raw). Waits for the GPU.
     pub(super) fn read_level(
@@ -414,7 +432,8 @@ pub(super) const NOISE_FILES: [&str; 3] = ["cloud_noise_shape.raw", "cloud_noise
 impl Renderer {
     /// The 3D noise's settings (see `VolumeNoise::from_args` for the
     /// order). The textures a change touches are made again before the
-    /// clouds are next drawn. Why not, when a value is bad (nothing changes
+    /// clouds are next drawn: whole before the first frame, then a share a
+    /// frame (`build_frame`). Why not, when a value is bad (nothing changes
     /// then).
     pub fn set_cloud_volume_noise(&mut self, args: [f64; 14]) -> Result<(), String> {
         self.cloud_noise.gen.settings = VolumeNoise::from_args(args)?;
@@ -422,8 +441,8 @@ impl Renderer {
     }
 
     /// Before the clouds are drawn: carry on remaking the noise textures
-    /// whose settings changed, at most FRAME_BUDGET of work a frame.
-    /// Nothing when none did.
+    /// whose settings changed, at most FRAME_BUDGET of work a frame (all of
+    /// it before the first frame: `build_frame`). Nothing when none did.
     pub(super) fn build_live_cloud_noise(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -431,16 +450,17 @@ impl Renderer {
     ) {
         let CloudNoise { gen, volumes, .. } = &mut self.cloud_noise;
         if !gen.dirty() {
+            gen.drawn = true;
             return;
         }
         match profiler {
             Some(profiler) => {
                 profiler.begin(PROFILER_LABEL);
                 let ts = profiler.compute_pass_timestamp_writes(PROFILER_LABEL);
-                gen.build(&self.queue, encoder, volumes, ts, Some(FRAME_BUDGET));
+                gen.build_frame(&self.queue, encoder, volumes, ts);
                 profiler.end(PROFILER_LABEL);
             }
-            None => gen.build(&self.queue, encoder, volumes, None, Some(FRAME_BUDGET)),
+            None => gen.build_frame(&self.queue, encoder, volumes, None),
         }
     }
 
@@ -587,6 +607,32 @@ mod tests {
             let b = read_texture_level(&device, &queue, &tex2[v], VOLUME_SIZES[v], 1);
             assert!(a == b, "volume {v}: mip 1 differs");
         }
+    }
+
+    /// One drawn frame as the renderer runs it (`build_frame`); whether work is left.
+    fn drawn_frame(device: &wgpu::Device, queue: &wgpu::Queue, gen: &mut CloudNoiseGen, tex: &[wgpu::Texture; 3]) -> bool {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        gen.build_frame(queue, &mut encoder, tex, None);
+        queue.submit(Some(encoder.finish()));
+        gen.dirty()
+    }
+
+    #[test]
+    fn settings_sent_before_the_first_drawn_frame_are_made_whole_for_it() {
+        // A game's saved look arrives during its startup: the first frame
+        // must draw it, not several frames of the default noise.
+        let Some((device, queue)) = try_device() else {
+            eprintln!("skip: no GPU adapter in this environment");
+            return;
+        };
+        let tex = volumes(&device);
+        let mut gen = CloudNoiseGen::new(&device);
+        build(&device, &queue, &mut gen, &tex);
+        gen.settings.seed = 3;
+        assert!(!drawn_frame(&device, &queue, &mut gen, &tex), "the first frame left work for later");
+        // From then on a change is spread over frames.
+        gen.settings.seed = 4;
+        assert!(drawn_frame(&device, &queue, &mut gen, &tex), "a later change was made in one frame");
     }
 
     #[test]
