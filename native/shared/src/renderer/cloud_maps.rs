@@ -120,7 +120,7 @@ pub(super) fn mip_chain(level0: Vec<f32>, w: u32, h: u32, channels: usize) -> Ve
 }
 
 /// Linear 0..1 channels in the GPU format's bytes.
-fn encode(format: RawFormat, texels: &[f32]) -> Vec<u8> {
+pub(super) fn encode(format: RawFormat, texels: &[f32]) -> Vec<u8> {
     match format {
         RawFormat::Rg16Unorm => texels
             .iter()
@@ -319,9 +319,9 @@ fn upload(
 }
 
 /// Which binding a map is bound to.
-const COVERAGE: usize = 0;
-const HEIGHT_LUT: usize = 1;
-const DISPLACEMENT: usize = 2;
+pub(super) const COVERAGE: usize = 0;
+pub(super) const HEIGHT_LUT: usize = 1;
+pub(super) const DISPLACEMENT: usize = 2;
 
 pub(super) struct CloudMaps {
     maps: std::collections::HashMap<u32, CloudMap>,
@@ -339,6 +339,9 @@ pub(super) struct CloudMaps {
     strip: Strip,
     /// `active_band` of the strip.
     active: [f32; 2],
+    /// The live height LUT (`cloud_map_gen.rs`): mixed into the strip in
+    /// place of the bound map's once a game has built one.
+    live_lut: Option<LutTexels>,
 }
 
 /// The LUT bound where the game has bound none: one row that removes both
@@ -367,6 +370,7 @@ impl CloudMaps {
             bound_lut,
             weights: DEFAULT_WEATHER_MIX,
             strip,
+            live_lut: None,
         }
     }
 
@@ -418,12 +422,48 @@ impl CloudMaps {
             })?
         };
         self.bound = [coverage, height_lut, displacement];
+        let lut = self.live_lut.clone().unwrap_or(lut);
+        self.use_lut(device, queue, lut);
+        Ok(())
+    }
+
+    /// Mix the strip from `lut` from now on; a strip of another height is a
+    /// new texture, so the caller rebuilds the bind group.
+    fn use_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lut: LutTexels) {
         if lut.height != self.strip.height {
             self.strip = create_strip(device, lut.height);
         }
         self.bound_lut = lut;
         self.remix(queue);
-        Ok(())
+    }
+
+    /// The live height LUT, in place of the bound one from now on (and
+    /// across later binds). The caller rebuilds the bind group.
+    pub(super) fn set_live_lut(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lut: LutTexels,
+    ) {
+        self.live_lut = Some(lut.clone());
+        self.use_lut(device, queue, lut);
+    }
+
+    /// What a texture preview shows of the bound maps (`cloud_preview.rs`):
+    /// coverage, the height LUT (the bound map's, all its columns), the
+    /// displacement, and the weather strip.
+    pub(super) fn preview_view(&self, slot: usize) -> &wgpu::TextureView {
+        if slot == HEIGHT_LUT {
+            return match self.maps.get(&self.bound[slot]) {
+                Some(map) => &map.view,
+                None => &self.placeholders[slot].view,
+            };
+        }
+        self.view(slot)
+    }
+
+    pub(super) fn strip_view(&self) -> &wgpu::TextureView {
+        &self.strip.view
     }
 
     fn remix(&mut self, queue: &wgpu::Queue) {
@@ -469,6 +509,9 @@ pub(super) struct ProceduralSkyBindings<'a> {
     pub(super) transmittance: &'a wgpu::TextureView,
     pub(super) noise: &'a CloudNoise,
     pub(super) maps: &'a CloudMaps,
+    /// Live coverage and displacement (`cloud_map_gen.rs`), bound in place
+    /// of the maps' own when a game has built them.
+    pub(super) live: Option<(&'a wgpu::TextureView, &'a wgpu::TextureView)>,
 }
 
 pub(super) fn procedural_sky_bind_group(
@@ -490,9 +533,9 @@ pub(super) fn procedural_sky_bind_group(
             view(6, &b.noise.detail_view),
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&b.noise.sampler) },
             view(8, &b.noise.warp_view),
-            view(9, b.maps.view(COVERAGE)),
+            view(9, b.live.map_or(b.maps.view(COVERAGE), |l| l.0)),
             view(10, b.maps.view(HEIGHT_LUT)),
-            view(11, b.maps.view(DISPLACEMENT)),
+            view(11, b.live.map_or(b.maps.view(DISPLACEMENT), |l| l.1)),
             view(12, &b.noise.blue_noise_view),
         ],
     })

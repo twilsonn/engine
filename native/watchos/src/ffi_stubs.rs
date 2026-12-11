@@ -627,6 +627,21 @@
 #[no_mangle] pub extern "C" fn bloom_set_cloud_tuning(_p0: f64, _p1: f64, _p2: f64, _p3: f64, _p4: f64, _p5: f64, _p6: f64, _p7: f64, _p8: f64) -> f64 {
     0.0
 }
+#[no_mangle] pub extern "C" fn bloom_set_cloud_coverage_noise(_p0: f64, _p1: f64, _p2: f64, _p3: f64, _p4: f64, _p5: f64, _p6: f64, _p7: f64, _p8: f64, _p9: f64, _p10: f64, _p11: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_set_cloud_displacement_noise(_p0: f64, _p1: f64, _p2: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_set_cloud_height_profile(_p0: f64, _p1: f64, _p2: f64, _p3: f64, _p4: f64, _p5: f64, _p6: f64, _p7: f64, _p8: f64, _p9: f64, _p10: f64, _p11: f64, _p12: f64, _p13: f64, _p14: f64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_bake_cloud_maps(_p0: i64) -> f64 {
+    0.0
+}
+#[no_mangle] pub extern "C" fn bloom_draw_cloud_texture(_p0: f64, _p1: f64, _p2: f64, _p3: f64, _p4: f64, _p5: f64) -> f64 {
+    0.0
+}
 #[no_mangle] pub extern "C" fn bloom_reset_cloud_history() -> f64 {
     0.0
 }

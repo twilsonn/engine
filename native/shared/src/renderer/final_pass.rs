@@ -270,6 +270,9 @@ impl Renderer {
         output_view: &wgpu::TextureView,
     ) {
         profiler.begin("overlay_2d");
+        if let Some(previews) = self.cloud_previews.as_ref() {
+            previews.record(encoder);
+        }
         if self.vertices_2d.is_empty() {
             profiler.end("overlay_2d");
             return;

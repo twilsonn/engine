@@ -423,6 +423,42 @@ pub fn bloom_set_cloud_tuning(sigma: f64, erode: f64, erosion_gain: f64, shape_f
 }
 
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn bloom_set_cloud_coverage_noise(
+    seed: f64, layer1_cells: f64, layer1_octaves: f64, edge_cells: f64, layer2_cells: f64, patch_cells: f64,
+    patch_octaves: f64, patch_low: f64, patch_high: f64, contrast: f64, offset_x: f64, offset_y: f64,
+) -> f64 {
+    let args = [seed, layer1_cells, layer1_octaves, edge_cells, layer2_cells, patch_cells, patch_octaves, patch_low, patch_high, contrast, offset_x, offset_y];
+    if engine().renderer.set_cloud_coverage_noise(args).is_ok() { 1.0 } else { 0.0 }
+}
+
+#[wasm_bindgen]
+pub fn bloom_set_cloud_displacement_noise(cells: f64, octaves: f64, strength: f64) -> f64 {
+    if engine().renderer.set_cloud_displacement_noise([cells, octaves, strength]).is_ok() { 1.0 } else { 0.0 }
+}
+
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn bloom_set_cloud_height_profile(
+    column: f64, a1: f64, b1: f64, f1: f64, d1: f64, t1: f64, a2: f64, b2: f64, f2: f64, d2: f64, t2: f64,
+    soft_base: f64, soft_gain: f64, soft_from: f64, soft_to: f64,
+) -> f64 {
+    let args = [a1, b1, f1, d1, t1, a2, b2, f2, d2, t2, soft_base, soft_gain, soft_from, soft_to];
+    if engine().renderer.set_cloud_height_profile(column, args).is_ok() { 1.0 } else { 0.0 }
+}
+
+#[wasm_bindgen]
+pub fn bloom_bake_cloud_maps(_dir: f64) -> f64 {
+    // Writes files: wasm has no fs.
+    0.0
+}
+
+#[wasm_bindgen]
+pub fn bloom_draw_cloud_texture(source: f64, channel: f64, x: f64, y: f64, w: f64, h: f64) -> f64 {
+    if engine().renderer.draw_cloud_texture(source, channel, x, y, w, h).is_ok() { 1.0 } else { 0.0 }
+}
+
+#[wasm_bindgen]
 pub fn bloom_reset_cloud_history() -> f64 {
     engine().renderer.reset_cloud_history();
     1.0

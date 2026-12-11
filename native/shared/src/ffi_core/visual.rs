@@ -939,6 +939,158 @@ macro_rules! __bloom_ffi_visual {
             })
         }
 
+        // bloom_set_cloud_coverage_noise  [source: art-direction]
+        // The live coverage map's noise (a dev panel): seed, layer 1 cells
+        // and octaves, edge cells, layer 2 cells, patch cells and octaves,
+        // patch low and high, contrast %, layer 2 offset x and y. The first
+        // map setting starts the live maps (renderer/cloud_map_gen.rs). 0,
+        // logged, when a value is out of range: nothing changes then.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_coverage_noise(
+            seed: f64,
+            layer1_cells: f64,
+            layer1_octaves: f64,
+            edge_cells: f64,
+            layer2_cells: f64,
+            patch_cells: f64,
+            patch_octaves: f64,
+            patch_low: f64,
+            patch_high: f64,
+            contrast: f64,
+            offset_x: f64,
+            offset_y: f64,
+        ) -> f64 {
+            $crate::ffi::guard("bloom_set_cloud_coverage_noise", move || {
+                let args = [
+                    seed,
+                    layer1_cells,
+                    layer1_octaves,
+                    edge_cells,
+                    layer2_cells,
+                    patch_cells,
+                    patch_octaves,
+                    patch_low,
+                    patch_high,
+                    contrast,
+                    offset_x,
+                    offset_y,
+                ];
+                match engine().renderer.set_cloud_coverage_noise(args) {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: set_cloud_coverage_noise: {}", error);
+                        0.0
+                    }
+                }
+            })
+        }
+
+        // bloom_set_cloud_displacement_noise  [source: art-direction]
+        // The live displacement map's noise: cells, octaves, strength. 0,
+        // logged, when a value is out of range.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_displacement_noise(
+            cells: f64,
+            octaves: f64,
+            strength: f64,
+        ) -> f64 {
+            $crate::ffi::guard("bloom_set_cloud_displacement_noise", move || match engine()
+                .renderer
+                .set_cloud_displacement_noise([cells, octaves, strength])
+            {
+                Ok(()) => 1.0,
+                Err(error) => {
+                    eprintln!("bloom: set_cloud_displacement_noise: {}", error);
+                    0.0
+                }
+            })
+        }
+
+        // bloom_set_cloud_height_profile  [source: art-direction]
+        // One column of the live height LUT (0 cumulus, 1 altocumulus, 2
+        // stratus): each layer's amount, bottom, full, fade and top over
+        // the cloud band, then the softness base, gain, from and to. 0,
+        // logged, when a value is out of range.
+        #[no_mangle]
+        pub extern "C" fn bloom_set_cloud_height_profile(
+            column: f64,
+            a1: f64,
+            b1: f64,
+            f1: f64,
+            d1: f64,
+            t1: f64,
+            a2: f64,
+            b2: f64,
+            f2: f64,
+            d2: f64,
+            t2: f64,
+            soft_base: f64,
+            soft_gain: f64,
+            soft_from: f64,
+            soft_to: f64,
+        ) -> f64 {
+            $crate::ffi::guard("bloom_set_cloud_height_profile", move || {
+                let args = [
+                    a1, b1, f1, d1, t1, a2, b2, f2, d2, t2, soft_base, soft_gain, soft_from,
+                    soft_to,
+                ];
+                match engine().renderer.set_cloud_height_profile(column, args) {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: set_cloud_height_profile: {}", error);
+                        0.0
+                    }
+                }
+            })
+        }
+
+        // bloom_bake_cloud_maps  [source: art-direction]
+        // Write the live maps' cloud_coverage.raw, cloud_height_lut.raw and
+        // cloud_displacement.raw into a folder, as the game's offline bake
+        // does (waits for the GPU). 0, logged, when a file can't be written.
+        #[no_mangle]
+        pub extern "C" fn bloom_bake_cloud_maps(dir_ptr: *const u8) -> f64 {
+            $crate::ffi::guard("bloom_bake_cloud_maps", move || {
+                let dir = $crate::string_header::str_from_header(dir_ptr);
+                let resolved: &str = &bloom_resolve_asset_path(dir);
+                match engine().renderer.bake_cloud_maps(resolved) {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: bake_cloud_maps '{}': {}", resolved, error);
+                        0.0
+                    }
+                }
+            })
+        }
+
+        // bloom_draw_cloud_texture  [source: art-direction]
+        // Draw a cloud map the sky reads into a 2D rect (a dev panel's
+        // preview): source 0 coverage, 1 displacement, 2 height LUT, 3 the
+        // weather strip; channel 0 RGB, 1..4 R/G/B/A as grey. 0, logged,
+        // when an argument is out of range.
+        #[no_mangle]
+        pub extern "C" fn bloom_draw_cloud_texture(
+            source: f64,
+            channel: f64,
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+        ) -> f64 {
+            $crate::ffi::guard("bloom_draw_cloud_texture", move || {
+                match engine()
+                    .renderer
+                    .draw_cloud_texture(source, channel, x, y, w, h)
+                {
+                    Ok(()) => 1.0,
+                    Err(error) => {
+                        eprintln!("bloom: draw_cloud_texture: {}", error);
+                        0.0
+                    }
+                }
+            })
+        }
+
         // bloom_reset_cloud_history  [source: art-direction]
         // Start the volumetric clouds' history afresh next frame, so a
         // change to them shows at once instead of blending in.

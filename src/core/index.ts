@@ -131,6 +131,19 @@ declare function bloom_set_cloud_tuning(
   ao: number, layerSpread: number, sun: number, ambient: number,
 ): number;
 declare function bloom_reset_cloud_history(): number;
+declare function bloom_set_cloud_coverage_noise(
+  seed: number, layer1Cells: number, layer1Octaves: number, edgeCells: number, layer2Cells: number,
+  patchCells: number, patchOctaves: number, patchLow: number, patchHigh: number, contrast: number,
+  offsetX: number, offsetY: number,
+): number;
+declare function bloom_set_cloud_displacement_noise(cells: number, octaves: number, strength: number): number;
+declare function bloom_set_cloud_height_profile(
+  column: number, amount1: number, bottom1: number, full1: number, fade1: number, top1: number,
+  amount2: number, bottom2: number, full2: number, fade2: number, top2: number,
+  softBase: number, softGain: number, softFrom: number, softTo: number,
+): number;
+declare function bloom_bake_cloud_maps(dir: number): number;
+declare function bloom_draw_cloud_texture(source: number, channel: number, x: number, y: number, w: number, h: number): number;
 declare function bloom_set_auto_exposure_rates(brighter: number, darker: number): number;
 declare function bloom_set_auto_exposure_range(min: number, max: number): number;
 declare function bloom_set_ssao_enabled(on: number): number;
@@ -1259,6 +1272,79 @@ export function setCloudTuning(
  */
 export function resetCloudHistory(): boolean {
   return bloom_reset_cloud_history() !== 0;
+}
+
+/**
+ * Rebuild the coverage map live from noise settings (a dev panel), as the
+ * offline bake (scripts/cloud-noise.py in a game) makes it: `seed` (NumPy
+ * seed of both maps' lattices), Perlin `layer1Cells` per tile over
+ * `layer1Octaves`, Worley `edgeCells` that break layer 1 into clumps, Worley
+ * `layer2Cells`, the Perlin mask that breaks layer 2 into patches
+ * (`patchCells`, `patchOctaves`; layer 2 starts at mask `patchLow` and is
+ * whole at `patchHigh`), `contrast` (percent clipped at each end by the
+ * stretch), and layer 2 moved by (`offsetX`, `offsetY`) tiles. The first
+ * map setting starts the live maps: from then on they are rebuilt whenever
+ * a setting changes and drawn instead of the loaded ones. Cells are whole;
+ * a Perlin fractal may reach 128 cells per tile, a Worley one 64 (x4 over
+ * its three octaves). False (logged) when a value is out of range.
+ */
+export function setCloudCoverageNoise(
+  seed: number, layer1Cells: number, layer1Octaves: number, edgeCells: number, layer2Cells: number,
+  patchCells: number, patchOctaves: number, patchLow: number, patchHigh: number, contrast: number,
+  offsetX: number, offsetY: number,
+): boolean {
+  return bloom_set_cloud_coverage_noise(seed, layer1Cells, layer1Octaves, edgeCells, layer2Cells, patchCells,
+    patchOctaves, patchLow, patchHigh, contrast, offsetX, offsetY) !== 0;
+}
+
+/**
+ * Rebuild the displacement map live: Perlin `cells` per tile over `octaves`,
+ * offsets scaled by `strength` (1 = the bake's full range). See
+ * setCloudCoverageNoise. False (logged) when a value is out of range.
+ */
+export function setCloudDisplacementNoise(cells: number, octaves: number, strength: number): boolean {
+  return bloom_set_cloud_displacement_noise(cells, octaves, strength) !== 0;
+}
+
+/**
+ * Rebuild one column of the height LUT live (`column` 0 cumulus, 1
+ * altocumulus, 2 stratus): each cloud layer's band over the cloud band's
+ * height (0 base, 1 top) as `amount` x smoothstep(bottom, full) x (1 -
+ * smoothstep(fade, top)), and the erosion softness `softBase` + `softGain`
+ * x smoothstep(softFrom, softTo). See setCloudCoverageNoise. False (logged)
+ * when a value is not finite or the column is not 0 to 2.
+ */
+export function setCloudHeightProfile(
+  column: number, amount1: number, bottom1: number, full1: number, fade1: number, top1: number,
+  amount2: number, bottom2: number, full2: number, fade2: number, top2: number,
+  softBase: number, softGain: number, softFrom: number, softTo: number,
+): boolean {
+  return bloom_set_cloud_height_profile(column, amount1, bottom1, full1, fade1, top1,
+    amount2, bottom2, full2, fade2, top2, softBase, softGain, softFrom, softTo) !== 0;
+}
+
+/**
+ * Write the cloud maps the sky draws (the live ones; the bake's defaults if
+ * no map setting was made) into `dir`, which must exist:
+ * cloud_coverage.raw, cloud_height_lut.raw and cloud_displacement.raw, in
+ * the offline bake's formats. The .json beside each is the caller's to
+ * write. Waits for the GPU. False (logged) when a file can't be written.
+ */
+export function bakeCloudMaps(dir: string): boolean {
+  return bloom_bake_cloud_maps(dir as any) !== 0;
+}
+
+/**
+ * Draw a cloud map the sky reads into a 2D rect, as part of the 2D batch (a
+ * dev panel's texture preview; it updates as the map changes): `source` 0
+ * coverage, 1 displacement, 2 height LUT (a column per weather type, cloud
+ * base at the bottom), 3 the weather's mixed strip the clouds read;
+ * `channel` 0 RGB as stored, 1 to 4 R, G, B or A alone as grey. The data is
+ * shown as stored (no colour curve). False (logged) when an argument is out
+ * of range.
+ */
+export function drawCloudTexture(source: number, channel: number, x: number, y: number, w: number, h: number): boolean {
+  return bloom_draw_cloud_texture(source, channel, x, y, w, h) !== 0;
 }
 
 /**
